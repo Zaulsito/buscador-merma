@@ -1751,6 +1751,7 @@ export default function AuditoriaPage({ onBackToSelector }) {
             productos={productos}
             productoInicial={productoSeleccionadoEan}
             onLimpiarProductoInicial={() => setProductoSeleccionadoEan(null)}
+            onProductoCreado={(nuevoProd) => setProductos(prev => [nuevoProd, ...prev])}
           />
         </div>
       )}

@@ -1,8 +1,10 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { useTheme } from "../context/ThemeContext";
 import toast from "react-hot-toast";
-import { calcEan13CheckDigit, buildEan13Modules } from "../utils/ean13Utils";
-import { getPrecioProducto } from "../utils/precioUtils";
+import { calcEan13CheckDigit, buildEan13Modules, normalizeEanInput } from "../utils/ean13Utils";
+import { getPrecioProducto, resolverPreciosIA, parsePrecioNumero } from "../utils/precioUtils";
+import { db } from "../firebase/config";
+import { collection, addDoc, serverTimestamp } from "firebase/firestore";
 
 /**
  * Componente SVG para renderizar el código de barras EAN-13 con calidad vectorial.
@@ -119,7 +121,12 @@ export function Ean13BarcodeSvg({ code13, className = "", scale = 1, showText = 
   );
 }
 
-export default function GeneradorEan13View({ productos = [], productoInicial = null, onLimpiarProductoInicial }) {
+export default function GeneradorEan13View({ 
+  productos = [], 
+  productoInicial = null, 
+  onLimpiarProductoInicial,
+  onProductoCreado 
+}) {
   const { t } = useTheme();
 
   // Estados del generador
@@ -133,15 +140,22 @@ export default function GeneradorEan13View({ productos = [], productoInicial = n
   const [basePlu, setBasePlu] = useState("2495190");
   
   // Valores para el cálculo
-  const [precioUnitario, setPrecioUnitario] = useState(9390); // $/kg
+  const [precioUnitario, setPrecioUnitario] = useState(9390); // $/kg o precio unitario
   const [pesoKg, setPesoKg] = useState(0.624); // kg (0.624 o 2.000)
   
   // Modo manual o sobreescritura de dígito
   const [sobreescribirCheckDigit, setSobreescribirCheckDigit] = useState(false);
   const [checkDigitManual, setCheckDigitManual] = useState("1");
   
-  // Para modo manual libre
+  // Para modo manual libre (12 dígitos base)
   const [codigoManual12, setCodigoManual12] = useState("249519005859");
+
+  // Estados de escaneo IA
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [isSavingCatalog, setIsSavingCatalog] = useState(false);
+  const [aiFeedback, setAiFeedback] = useState(null); // { tipo: 'existente'|'nuevo', producto, datos, mensaje }
+  const fileInputRef = useRef(null);
+  const cameraInputRef = useRef(null);
 
   // Historial de códigos generados
   const [historial, setHistorial] = useState(() => {
@@ -179,14 +193,29 @@ export default function GeneradorEan13View({ productos = [], productoInicial = n
     setNombreProducto(prod.nombre || "Producto Balanza");
     setMarca(prod.marca || prod.categoria || "Supermercado");
 
-    // Extraer base PLU: si el EAN tiene 7+ dígitos, tomamos los primeros 7
-    let cleanCode = (prod.ean || prod.sku || "").replace(/\D/g, "");
-    if (cleanCode.length >= 7) {
+    const cleanCode = (prod.ean || prod.sku || "").replace(/\D/g, "");
+
+    // Si tiene 11 o más dígitos (EAN / UPC retail estándar)
+    if (cleanCode.length >= 11) {
+      const norm = normalizeEanInput(cleanCode);
+      setModo("manual");
+      setCodigoManual12(norm.code12);
+      setCheckDigitManual(String(norm.checkDigit));
+      setSobreescribirCheckDigit(true);
+    } else if (
+      cleanCode.length >= 7 && 
+      (cleanCode.startsWith("20") || cleanCode.startsWith("24") || cleanCode.startsWith("25") || cleanCode.startsWith("28") || cleanCode.startsWith("29"))
+    ) {
+      // Código de balanza estándar
+      setModo("precio");
       setBasePlu(cleanCode.slice(0, 7));
+      setSobreescribirCheckDigit(false);
     } else if (cleanCode.length > 0) {
-      // Si tiene menos de 7 (ej: un PLU de 5 dígitos como 95190), anteponemos 24
+      // PLU corto (ej: 5 dígitos como 95190)
       const padded = cleanCode.padStart(5, "0").slice(-5);
+      setModo("precio");
       setBasePlu("24" + padded);
+      setSobreescribirCheckDigit(false);
     } else {
       setBasePlu("2495190");
     }
@@ -205,6 +234,241 @@ export default function GeneradorEan13View({ productos = [], productoInicial = n
       toast.success(`Producto cargado: ${prod.nombre}`);
     }
   };
+
+  // Entrada inteligente de código manual
+  const handleInputManualChange = (valRaw) => {
+    const clean = valRaw.replace(/\D/g, "");
+    if (clean.length === 13) {
+      setCodigoManual12(clean.slice(0, 12));
+      setCheckDigitManual(clean.slice(12, 13));
+      setSobreescribirCheckDigit(true);
+    } else if (clean.length === 11 || clean.length === 12) {
+      const norm = normalizeEanInput(clean);
+      setCodigoManual12(norm.code12);
+      setCheckDigitManual(String(norm.checkDigit));
+      setSobreescribirCheckDigit(true);
+    } else {
+      setCodigoManual12(clean.slice(0, 12));
+    }
+  };
+
+  // Procesar archivo de imagen seleccionado o capturado
+  const procesarArchivoImagen = (file) => {
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      toast.error("Por favor selecciona un archivo de imagen válido (JPG, PNG, WEBP)");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const result = e.target.result;
+      const base64Data = result.split(",")[1];
+      const mimeType = file.type || "image/jpeg";
+      ejecutarAnalisisIA(base64Data, mimeType);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // Ejecutar análisis con IA en /api/analizar-ficha
+  const ejecutarAnalisisIA = async (base64Data, mimeType) => {
+    setIsAnalyzing(true);
+    setAiFeedback(null);
+    const toastId = toast.loading("Analizando foto con IA y extrayendo código EAN...", {
+      icon: "🤖",
+      style: { borderRadius: "12px", background: "#1e293b", color: "#fff" }
+    });
+
+    try {
+      const res = await fetch("/api/analizar-ficha", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          image: base64Data,
+          mimeType,
+          tipo: "auditoria_producto"
+        })
+      });
+
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        throw new Error(data.error || "Error al procesar la imagen con IA");
+      }
+
+      let resultStr = data.text || data.descripcionProceso || "";
+      const jsonMatch = resultStr.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        resultStr = jsonMatch[0];
+      } else {
+        resultStr = resultStr.replace(/```json/g, "").replace(/```/g, "").trim();
+      }
+
+      const parsed = JSON.parse(resultStr);
+
+      const nombreExtraido = (parsed.nombre || parsed.Nombre || parsed.NOMBRE || parsed.producto || "").trim();
+      const rawEan = String(parsed.ean || parsed.EAN || parsed.codigo_ean || parsed.codigo_barra || parsed.codBarra || "").trim();
+      const skuExtraido = String(parsed.sku || parsed.SKU || parsed.codigo_sku || parsed.codigo || "").trim();
+      const marcaExtraida = (parsed.marca || parsed.Marca || parsed.MARCA || "").trim();
+      const categoriaExtraida = (parsed.categoria || parsed.Categoria || parsed.CATEGORIA || "").trim();
+
+      const {
+        numPrecioExtraido,
+        numPrecioOfertaExtraido,
+        tieneOfertaExtraida,
+      } = resolverPreciosIA(parsed, resultStr);
+
+      const codigoParaNormalizar = rawEan || skuExtraido;
+      if (!codigoParaNormalizar && !nombreExtraido) {
+        toast.error("La IA no detectó un código EAN ni nombre en la foto. Intenta con una imagen más nítida.", { id: toastId, duration: 6000 });
+        setIsAnalyzing(false);
+        return;
+      }
+
+      // Normalizar EAN usando algoritmo GS1
+      const norm = normalizeEanInput(codigoParaNormalizar);
+
+      // Actualizar datos del producto en pantalla
+      if (nombreExtraido) setNombreProducto(nombreExtraido);
+      if (marcaExtraida) setMarca(marcaExtraida);
+      
+      const precioFinal = (tieneOfertaExtraida && numPrecioOfertaExtraido) ? numPrecioOfertaExtraido : (numPrecioExtraido || 0);
+      if (precioFinal > 0) {
+        setPrecioUnitario(precioFinal);
+      }
+
+      // Configurar modo de código
+      const cleanDigits = codigoParaNormalizar.replace(/\D/g, "");
+      const esPrefijoBalanza = (cleanDigits.startsWith("20") || cleanDigits.startsWith("24") || cleanDigits.startsWith("25") || cleanDigits.startsWith("28") || cleanDigits.startsWith("29")) && cleanDigits.length <= 7;
+
+      if (esPrefijoBalanza) {
+        setModo("precio");
+        setBasePlu(cleanDigits.padStart(7, "0").slice(0, 7));
+        setSobreescribirCheckDigit(false);
+      } else {
+        // Retail EAN / UPC
+        setModo("manual");
+        setCodigoManual12(norm.code12);
+        setCheckDigitManual(String(norm.checkDigit));
+        setSobreescribirCheckDigit(true);
+      }
+
+      // Verificar si existe en el catálogo actual de productos
+      const cleanBusqueda = cleanDigits;
+      const productoExistente = productos.find(p => {
+        const pEan = (p.ean || "").replace(/\D/g, "");
+        const pSku = (p.sku || "").replace(/\D/g, "");
+        if (cleanBusqueda && (pEan === cleanBusqueda || pSku === cleanBusqueda)) return true;
+        if (norm?.fullEan13 && pEan === norm.fullEan13) return true;
+        if (nombreExtraido && p.nombre && p.nombre.toLowerCase().trim() === nombreExtraido.toLowerCase().trim()) return true;
+        return false;
+      });
+
+      if (productoExistente) {
+        setProductoSeleccionado(productoExistente);
+        setAiFeedback({
+          tipo: "existente",
+          producto: productoExistente,
+          mensaje: `Producto encontrado en tu catálogo: "${productoExistente.nombre}"`
+        });
+        toast.success(`¡EAN detectado! Producto cargado: ${productoExistente.nombre}`, { id: toastId });
+      } else {
+        setProductoSeleccionado(null);
+        setAiFeedback({
+          tipo: "nuevo",
+          datos: {
+            nombre: nombreExtraido || "Producto Sin Nombre",
+            ean: norm.fullEan13 || cleanDigits,
+            rawEan: rawEan || cleanDigits,
+            sku: skuExtraido || cleanDigits.slice(-6),
+            marca: marcaExtraida || "",
+            categoria: categoriaExtraida || "Todas",
+            precio: numPrecioExtraido || (precioFinal > 0 ? precioFinal : 0),
+            precioOferta: numPrecioOfertaExtraido,
+            enOferta: tieneOfertaExtraida
+          },
+          mensaje: `¡Código EAN detectado: ${norm.fullEan13 || cleanDigits}! Código de barras generado automáticamente.`
+        });
+        toast.success(`¡Código EAN extraído (${norm.fullEan13})! Código generado`, { id: toastId });
+      }
+
+    } catch (err) {
+      console.error("Error en análisis IA:", err);
+      toast.error(`Error al analizar: ${err.message}`, { id: toastId });
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
+
+  // Guardar en catálogo el producto detectado por IA
+  const guardarProductoEnCatalogo = async () => {
+    if (!aiFeedback?.datos) return;
+    const datos = aiFeedback.datos;
+    setIsSavingCatalog(true);
+    const toastId = toast.loading("Guardando producto en el catálogo...", {
+      style: { borderRadius: "12px", background: "#1e293b", color: "#fff" }
+    });
+
+    try {
+      const nuevoProducto = {
+        nombre: datos.nombre.trim(),
+        ean: datos.ean.trim(),
+        sku: datos.sku.trim(),
+        precio: parsePrecioNumero(datos.precio) || 0,
+        enOferta: Boolean(datos.enOferta && datos.precioOferta),
+        precioOferta: parsePrecioNumero(datos.precioOferta) || null,
+        marca: (datos.marca || "").trim(),
+        categoria: (datos.categoria || "Todas").trim(),
+        ubicacion: "",
+        imagen: null,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      };
+
+      const docRef = await addDoc(collection(db, "auditoria_productos"), nuevoProducto);
+      const docGuardado = { id: docRef.id, ...nuevoProducto };
+
+      if (onProductoCreado) {
+        onProductoCreado(docGuardado);
+      }
+      setProductoSeleccionado(docGuardado);
+      setAiFeedback({
+        tipo: "existente",
+        producto: docGuardado,
+        mensaje: `¡"${docGuardado.nombre}" guardado con éxito en el catálogo!`
+      });
+      toast.success("Producto guardado exitosamente en el catálogo de auditoría", { id: toastId });
+    } catch (err) {
+      console.error("Error al guardar en catálogo:", err);
+      toast.error(`Error al guardar: ${err.message}`, { id: toastId });
+    } finally {
+      setIsSavingCatalog(false);
+    }
+  };
+
+  // Pegar imagen desde el portapapeles con Ctrl + V
+  useEffect(() => {
+    const handlePaste = (e) => {
+      const target = e.target;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) {
+        return;
+      }
+      const items = e.clipboardData?.items;
+      if (!items) return;
+
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].type.indexOf("image") !== -1) {
+          const file = items[i].getAsFile();
+          if (file) {
+            e.preventDefault();
+            procesarArchivoImagen(file);
+            break;
+          }
+        }
+      }
+    };
+
+    window.addEventListener("paste", handlePaste);
+    return () => window.removeEventListener("paste", handlePaste);
+  }, [productos]);
 
   // Cálculos reactivos
   const totalCalculado = useMemo(() => {
@@ -255,13 +519,31 @@ export default function GeneradorEan13View({ productos = [], productoInicial = n
 
   // Desglose de segmentos para visualización explicativa
   const desglose = useMemo(() => {
+    if (modo === "manual") {
+      return {
+        esManual: true,
+        box1Label: "Prefijo / País",
+        box1Val: fullEan13.slice(0, 3),
+        box2Label: "Código Producto",
+        box2Val: fullEan13.slice(3, 12),
+        box3Label: "Dígito Verif.",
+        box3Val: fullEan13.slice(12, 13),
+        box4Label: "Estado GS1",
+        box4Val: (checkDigitGs1 === finalCheckDigit) ? "Válido" : "Manual"
+      };
+    }
     return {
-      prefijo: fullEan13.slice(0, 2),       // "24"
-      plu: fullEan13.slice(2, 7),           // "95190"
-      payload: fullEan13.slice(7, 12),       // "05859" o "18780"
-      checkDigit: fullEan13.slice(12, 13)   // "4" o "1"
+      esManual: false,
+      box1Label: "Prefijo",
+      box1Val: fullEan13.slice(0, 2),
+      box2Label: "PLU",
+      box2Val: fullEan13.slice(2, 7),
+      box3Label: modo === "peso" ? "Gramos" : "Precio",
+      box3Val: fullEan13.slice(7, 12),
+      box4Label: "Dígito",
+      box4Val: fullEan13.slice(12, 13)
     };
-  }, [fullEan13]);
+  }, [fullEan13, modo, checkDigitGs1, finalCheckDigit]);
 
   // Guardar en historial cuando se genera o consulta
   const registrarEnHistorial = () => {
@@ -507,6 +789,129 @@ export default function GeneradorEan13View({ productos = [], productoInicial = n
                 </button>
               )}
             </div>
+
+            {/* Tarjeta de Extracción con IA desde Foto */}
+            <div className="p-4 rounded-xl bg-gradient-to-r from-purple-500/15 via-indigo-500/10 to-teal-500/10 border border-purple-500/30 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <span className="p-2 rounded-xl bg-purple-500/20 text-purple-300 border border-purple-500/30">
+                    <span className="material-symbols-outlined text-[22px]">smart_toy</span>
+                  </span>
+                  <div>
+                    <h4 className="text-xs sm:text-sm font-black text-white flex items-center gap-1.5">
+                      <span>Extraer EAN con IA desde Foto</span>
+                      <span className="px-1.5 py-0.5 rounded text-[9px] font-black bg-gradient-to-r from-purple-500 to-indigo-500 text-white uppercase tracking-wider">
+                        Auto EAN-13
+                      </span>
+                    </h4>
+                    <p className="text-[11px] text-slate-400">
+                      Sube una foto o captura de la ficha/etiqueta para generar el código de barra automáticamente.
+                    </p>
+                  </div>
+                </div>
+
+                {/* Botones de Acción */}
+                <div className="flex items-center gap-2 shrink-0">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      if (e.target.files?.[0]) procesarArchivoImagen(e.target.files[0]);
+                      e.target.value = "";
+                    }}
+                  />
+                  <input
+                    ref={cameraInputRef}
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    className="hidden"
+                    onChange={(e) => {
+                      if (e.target.files?.[0]) procesarArchivoImagen(e.target.files[0]);
+                      e.target.value = "";
+                    }}
+                  />
+
+                  <button
+                    type="button"
+                    disabled={isAnalyzing}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="px-3 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 active:scale-95 text-white font-bold text-xs shadow-md shadow-purple-500/30 transition-all flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <span className="material-symbols-outlined text-[16px]">upload_file</span>
+                    <span>Subir Foto</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isAnalyzing}
+                    onClick={() => cameraInputRef.current?.click()}
+                    className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 active:scale-95 text-white font-bold text-xs border border-white/10 transition-all flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <span className="material-symbols-outlined text-[16px]">photo_camera</span>
+                    <span>Cámara</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between text-[10px] text-slate-400 border-t border-white/5 pt-2">
+                <span className="flex items-center gap-1">
+                  <span className="material-symbols-outlined text-[14px] text-purple-400">content_paste</span>
+                  <span>También puedes pegar una captura directamente con <strong className="text-purple-300 font-mono">Ctrl + V</strong></span>
+                </span>
+                {isAnalyzing && (
+                  <span className="flex items-center gap-1 text-purple-300 font-bold animate-pulse">
+                    <span className="w-2 h-2 rounded-full bg-purple-400 animate-ping"></span>
+                    Analizando imagen con IA...
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* Banner de Feedback de IA */}
+            {aiFeedback && (
+              <div className={`p-3.5 rounded-xl border transition-all ${
+                aiFeedback.tipo === "existente"
+                  ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                  : "bg-purple-500/10 border-purple-500/30 text-purple-200"
+              }`}>
+                <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <span className={`material-symbols-outlined text-[22px] ${
+                      aiFeedback.tipo === "existente" ? "text-emerald-400" : "text-purple-400"
+                    }`}>
+                      {aiFeedback.tipo === "existente" ? "check_circle" : "auto_awesome"}
+                    </span>
+                    <div>
+                      <p className="text-xs font-bold leading-tight">
+                        {aiFeedback.mensaje}
+                      </p>
+                      {aiFeedback.datos && (
+                        <p className="text-[10px] text-slate-400 font-mono mt-0.5">
+                          EAN: <strong className="text-white">{aiFeedback.datos.ean}</strong> &bull; SKU: <strong className="text-white">{aiFeedback.datos.sku || "S/N"}</strong> &bull; Precio: <strong className="text-white">${aiFeedback.datos.precio?.toLocaleString("es-CL")}</strong>
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  {aiFeedback.tipo === "nuevo" && aiFeedback.datos && (
+                    <button
+                      type="button"
+                      disabled={isSavingCatalog}
+                      onClick={guardarProductoEnCatalogo}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold text-xs shadow-md shadow-emerald-500/20 transition-all flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                    >
+                      <span className="material-symbols-outlined text-[16px]">
+                        {isSavingCatalog ? "hourglass_top" : "add_circle"}
+                      </span>
+                      <span>{isSavingCatalog ? "Guardando..." : "Guardar en Catálogo"}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
 
             {/* Buscador de productos */}
             <div className="relative">
@@ -756,19 +1161,24 @@ export default function GeneradorEan13View({ productos = [], productoInicial = n
               </div>
             ) : (
               <div>
-                <label className={`text-xs font-bold ${t.textSecondary} block mb-1.5`}>
-                  Primeros 12 Dígitos del EAN-13
-                </label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className={`text-xs font-bold ${t.textSecondary}`}>
+                    Código EAN-13 / UPC Directo (11, 12 o 13 dígitos)
+                  </label>
+                  <span className="text-[10px] font-mono text-purple-400">
+                    {fullEan13.length}/13 dígitos
+                  </span>
+                </div>
                 <input
                   type="text"
-                  maxLength={12}
-                  value={codigoManual12}
-                  onChange={(e) => setCodigoManual12(e.target.value.replace(/\D/g, ""))}
+                  maxLength={13}
+                  value={codigoManual12 + (sobreescribirCheckDigit ? checkDigitManual : "")}
+                  onChange={(e) => handleInputManualChange(e.target.value)}
                   className={`w-full px-3 py-2.5 rounded-xl font-mono text-base font-bold bg-black/20 border border-purple-500/50 ${t.text} focus:outline-none`}
-                  placeholder="249519005859"
+                  placeholder="Ej: 80432402719 o 7801234567890"
                 />
                 <p className="text-[10px] text-slate-400 mt-1">
-                  Ingresa exactamente 12 dígitos. El 13º dígito se calcula automáticamente vía Modulo-10.
+                  Soporta EAN-13 (13 dígitos) y UPC retail (11 o 12 dígitos). Normaliza y valida automáticamente vía Modulo-10.
                 </p>
               </div>
             )}
@@ -1025,22 +1435,20 @@ export default function GeneradorEan13View({ productos = [], productoInicial = n
             {/* Desglose visual por colores */}
             <div className="grid grid-cols-4 gap-1.5 text-center">
               <div className="p-2 rounded-lg bg-purple-500/15 border border-purple-500/30">
-                <span className="text-[9px] text-purple-300 font-bold block uppercase">Prefijo</span>
-                <span className="font-mono font-black text-sm text-purple-400">{desglose.prefijo}</span>
+                <span className="text-[9px] text-purple-300 font-bold block uppercase truncate">{desglose.box1Label}</span>
+                <span className="font-mono font-black text-sm text-purple-400 truncate block">{desglose.box1Val}</span>
               </div>
               <div className="p-2 rounded-lg bg-blue-500/15 border border-blue-500/30">
-                <span className="text-[9px] text-blue-300 font-bold block uppercase">PLU</span>
-                <span className="font-mono font-black text-sm text-blue-400">{desglose.plu}</span>
+                <span className="text-[9px] text-blue-300 font-bold block uppercase truncate">{desglose.box2Label}</span>
+                <span className="font-mono font-black text-sm text-blue-400 truncate block">{desglose.box2Val}</span>
               </div>
               <div className="p-2 rounded-lg bg-emerald-500/15 border border-emerald-500/30">
-                <span className="text-[9px] text-emerald-300 font-bold block uppercase">
-                  {modo === "peso" ? "Gramos" : "Precio"}
-                </span>
-                <span className="font-mono font-black text-sm text-emerald-400">{desglose.payload}</span>
+                <span className="text-[9px] text-emerald-300 font-bold block uppercase truncate">{desglose.box3Label}</span>
+                <span className="font-mono font-black text-sm text-emerald-400 truncate block">{desglose.box3Val}</span>
               </div>
               <div className="p-2 rounded-lg bg-amber-500/15 border border-amber-500/30">
-                <span className="text-[9px] text-amber-300 font-bold block uppercase">Dígito</span>
-                <span className="font-mono font-black text-sm text-amber-400">{desglose.checkDigit}</span>
+                <span className="text-[9px] text-amber-300 font-bold block uppercase truncate">{desglose.box4Label}</span>
+                <span className="font-mono font-black text-sm text-amber-400 truncate block">{desglose.box4Val}</span>
               </div>
             </div>
 
@@ -1140,26 +1548,30 @@ export default function GeneradorEan13View({ productos = [], productoInicial = n
                 )}
               </div>
 
-              {/* Fila de Métricas: Precio/kg, Peso, Total */}
+              {/* Fila de Métricas: Precio/kg o Precio Ref, Peso, Total */}
               <div className="grid grid-cols-3 gap-2 py-2 border-y border-dashed border-slate-300 text-center">
                 <div className="border-r border-slate-200 pr-1">
-                  <span className="text-[9px] font-bold text-slate-500 uppercase block">$/kg</span>
+                  <span className="text-[9px] font-bold text-slate-500 uppercase block">
+                    {modo === "manual" ? "Precio Ref." : "$/kg"}
+                  </span>
                   <span className="text-xs font-black text-slate-800 font-mono">
                     ${precioUnitario.toLocaleString("es-CL")}
                   </span>
                 </div>
 
                 <div className="border-r border-slate-200 pr-1">
-                  <span className="text-[9px] font-bold text-slate-500 uppercase block">Peso Neto</span>
+                  <span className="text-[9px] font-bold text-slate-500 uppercase block">
+                    {modo === "manual" ? "Unidad" : "Peso Neto"}
+                  </span>
                   <span className="text-xs font-black text-slate-800 font-mono">
-                    {pesoKg.toFixed(3)} kg
+                    {modo === "manual" ? "1 uni" : `${pesoKg.toFixed(3)} kg`}
                   </span>
                 </div>
 
                 <div>
                   <span className="text-[9px] font-bold text-slate-500 uppercase block">Total a Pagar</span>
                   <span className="text-sm font-black text-slate-900 font-mono">
-                    ${totalCalculado.toLocaleString("es-CL")}
+                    ${(modo === "manual" ? precioUnitario : totalCalculado).toLocaleString("es-CL")}
                   </span>
                 </div>
               </div>

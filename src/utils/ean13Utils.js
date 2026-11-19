@@ -70,3 +70,99 @@ export function buildEan13Modules(code13) {
 
   return modules; // Exactamente 95 módulos
 }
+
+/**
+ * Normaliza cualquier entrada de código de barra (11, 12, 13 dígitos o corto)
+ * a su estructura EAN-13 estándar (code12 + checkDigit + fullEan13).
+ */
+export function normalizeEanInput(raw) {
+  if (!raw && raw !== 0) {
+    return { code12: "", checkDigit: 0, expectedCheckDigit: 0, fullEan13: "", isValido: false, formato: "Vacío" };
+  }
+  const clean = String(raw).replace(/\D/g, "");
+  if (!clean) {
+    return { code12: "", checkDigit: 0, expectedCheckDigit: 0, fullEan13: "", isValido: false, formato: "Vacío" };
+  }
+
+  // Caso 1: 13 dígitos (EAN-13 completo estándar)
+  if (clean.length === 13) {
+    const code12 = clean.slice(0, 12);
+    const expectedCd = calcEan13CheckDigit(code12);
+    const actualCd = parseInt(clean[12], 10);
+    return {
+      code12,
+      checkDigit: actualCd,
+      expectedCheckDigit: expectedCd,
+      fullEan13: clean,
+      isValido: expectedCd === actualCd,
+      formato: "EAN-13"
+    };
+  }
+
+  // Caso 2: 12 dígitos (UPC-A estándar o 12 dígitos sin check digit)
+  if (clean.length === 12) {
+    // Si ya es un UPC-A válido de 12 dígitos con su check digit al final:
+    const candidate12 = "0" + clean.slice(0, 11);
+    const upcCd = calcEan13CheckDigit(candidate12);
+    const lastDigit = parseInt(clean[11], 10);
+    if (upcCd === lastDigit) {
+      return {
+        code12: candidate12,
+        checkDigit: lastDigit,
+        expectedCheckDigit: upcCd,
+        fullEan13: candidate12 + String(lastDigit),
+        isValido: true,
+        formato: "UPC-A / EAN-13"
+      };
+    }
+    // Si no coincide, se asume payload de 12 dígitos y se calcula el 13
+    const cd = calcEan13CheckDigit(clean);
+    return {
+      code12: clean,
+      checkDigit: cd,
+      expectedCheckDigit: cd,
+      fullEan13: clean + String(cd),
+      isValido: true,
+      formato: "EAN-13"
+    };
+  }
+
+  // Caso 3: 11 dígitos (UPC-A sin el 0 inicial, ej: 80432402719)
+  if (clean.length === 11) {
+    const candidate12 = "00" + clean.slice(0, 10);
+    const expectedCd = calcEan13CheckDigit(candidate12);
+    const lastDigit = parseInt(clean[10], 10);
+    if (expectedCd === lastDigit) {
+      return {
+        code12: candidate12,
+        checkDigit: lastDigit,
+        expectedCheckDigit: expectedCd,
+        fullEan13: candidate12 + String(lastDigit),
+        isValido: true,
+        formato: "UPC / EAN-13"
+      };
+    }
+    const code12 = clean.padStart(12, "0");
+    const cd = calcEan13CheckDigit(code12);
+    return {
+      code12,
+      checkDigit: cd,
+      expectedCheckDigit: cd,
+      fullEan13: code12 + String(cd),
+      isValido: true,
+      formato: "EAN-13"
+    };
+  }
+
+  // Caso 4: Códigos cortos (PLU o EAN-8)
+  const code12 = clean.padStart(12, "0").slice(-12);
+  const cd = calcEan13CheckDigit(code12);
+  return {
+    code12,
+    checkDigit: cd,
+    expectedCheckDigit: cd,
+    fullEan13: code12 + String(cd),
+    isValido: true,
+    formato: clean.length <= 8 ? "EAN-8 / Corto" : "EAN-13"
+  };
+}
