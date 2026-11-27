@@ -3,7 +3,7 @@ import { useAuth } from "../context/AuthContext";
 import DecorativeBackground from "../components/DecorativeBackground";
 import { useTheme } from "../context/ThemeContext";
 import { db, storage } from "../firebase/config";
-import { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, serverTimestamp } from "firebase/firestore";
+import { collection, getDocs, addDoc, setDoc, updateDoc, deleteDoc, doc, serverTimestamp } from "firebase/firestore";
 import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
 import toast from "react-hot-toast";
 import ManageCategoriasAuditoria from "../components/ManageCategoriasAuditoria";
@@ -82,19 +82,40 @@ const DEFAULT_SECTORES_BOTILLERIA = [
 
 const DEFAULT_CATEGORIAS = [
   "Abarrotes", 
+  "Aseo y Limpieza",
   "Botillería", 
-  "Lácteos", 
-  "Fiambrería", 
   "Carnicería", 
-  "Pescadería", 
-  "Verdulería", 
+  "Fiambrería", 
+  "Lácteos", 
+  "Mascotas",
+  "Menaje y Hogar",
+  "Mundo Bio",
   "Panadería", 
   "Pastelería",
-  "Aseo y Limpieza",
-  "Perfumería"
+  "Perfumería",
+  "Pescadería", 
+  "Textil",
+  "Verdulería"
 ];
 
 const sortCategorias = (list) => [...list].sort((a, b) => (a.nombre || "").localeCompare(b.nombre || "", "es", { sensitivity: "base" }));
+
+const extraerCodigoPasillo = (texto) => {
+  if (!texto) return null;
+  const match = String(texto).match(/(\d+)[\s-_]*([A-Da-d])/);
+  if (match) return (match[1] + match[2]).toUpperCase();
+  const matchSingle = String(texto).match(/(\d+[A-Da-d])/);
+  if (matchSingle) return matchSingle[1].toUpperCase();
+  return null;
+};
+
+const formatearCodigoPasillo = (cod) => {
+  if (!cod) return "";
+  const clean = String(cod).trim();
+  const match = clean.match(/^(\d+)[\s-_]*([A-Za-z])$/);
+  if (match) return `${match[1]}-${match[2].toUpperCase()}`;
+  return clean.toUpperCase();
+};
 
 const getCategoriaEstilo = (catNombre) => {
   const key = normalizeText(catNombre);
@@ -257,6 +278,7 @@ export default function AuditoriaPage({ onBackToSelector }) {
   const [manageCatOpen, setManageCatOpen] = useState(false);
   const [manageSectoresOpen, setManageSectoresOpen] = useState(false);
   const [sectores, setSectores] = useState([]);
+  const [elementosMapa, setElementosMapa] = useState([]);
   
   const [editando, setEditando] = useState(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -302,6 +324,78 @@ export default function AuditoriaPage({ onBackToSelector }) {
     });
   };
 
+  // Limpieza y deduplicación de categorías en Firestore
+  const limpiarDuplicadosCategorias = async (docs) => {
+    const vistos = new Map();
+    const duplicadosParaEliminar = [];
+    const unicos = [];
+
+    for (const d of docs) {
+      const data = typeof d.data === "function" ? d.data() : d;
+      const id = d.id;
+      const nombreTrim = (data.nombre || "").trim();
+      const nombreNorm = nombreTrim.toLowerCase();
+      if (!nombreNorm) continue;
+
+      if (!vistos.has(nombreNorm)) {
+        vistos.set(nombreNorm, id);
+        unicos.push({ id, ...data, nombre: nombreTrim });
+      } else {
+        duplicadosParaEliminar.push(id);
+      }
+    }
+
+    if (duplicadosParaEliminar.length > 0) {
+      console.warn(`[Auditoría] Eliminando ${duplicadosParaEliminar.length} categorías duplicadas de Firestore...`);
+      try {
+        await Promise.allSettled(
+          duplicadosParaEliminar.map(id => deleteDoc(doc(db, "auditoria_categorias", id)))
+        );
+      } catch (err) {
+        console.warn("Error al eliminar categorías duplicadas:", err);
+      }
+    }
+
+    return unicos;
+  };
+
+  // Limpieza y deduplicación de sectores en Firestore
+  const limpiarDuplicadosSectores = async (docs) => {
+    const vistos = new Set();
+    const duplicadosParaEliminar = [];
+    const unicos = [];
+
+    for (const d of docs) {
+      if (d.id === "_diseno_mapa_") continue;
+      const data = typeof d.data === "function" ? d.data() : d;
+      const id = d.id;
+      const nomTrim = (data.nombre || "").trim();
+      const secTrim = (data.seccion || "").trim();
+      if (!nomTrim) continue;
+
+      const key = `${secTrim.toLowerCase()}_${nomTrim.toLowerCase()}`;
+      if (!vistos.has(key)) {
+        vistos.add(key);
+        unicos.push({ id, ...data, nombre: nomTrim, seccion: secTrim });
+      } else {
+        duplicadosParaEliminar.push(id);
+      }
+    }
+
+    if (duplicadosParaEliminar.length > 0) {
+      console.warn(`[Auditoría] Eliminando ${duplicadosParaEliminar.length} sectores duplicados de Firestore...`);
+      try {
+        await Promise.allSettled(
+          duplicadosParaEliminar.map(id => deleteDoc(doc(db, "auditoria_sectores", id)))
+        );
+      } catch (err) {
+        console.warn("Error al eliminar sectores duplicados:", err);
+      }
+    }
+
+    return unicos;
+  };
+
   const cargarDatos = async () => {
     try {
       setLoading(true);
@@ -312,26 +406,45 @@ export default function AuditoriaPage({ onBackToSelector }) {
       // Cargar categorias
       const cSnap = await getDocs(collection(db, "auditoria_categorias"));
       if (cSnap.empty) {
-        // Inicializar
+        // Inicializar usando setDoc con ID determinista para evitar duplicación por race condition
         for (const cat of DEFAULT_CATEGORIAS) {
-          await addDoc(collection(db, "auditoria_categorias"), { nombre: cat });
+          const docId = "cat_" + cat.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "_");
+          await setDoc(doc(db, "auditoria_categorias", docId), { nombre: cat }, { merge: true });
         }
         const cSnapNew = await getDocs(collection(db, "auditoria_categorias"));
-        setCategoriasList(sortCategorias(cSnapNew.docs.map(d => ({ id: d.id, ...d.data() }))));
+        const unicos = await limpiarDuplicadosCategorias(cSnapNew.docs);
+        setCategoriasList(sortCategorias(unicos));
       } else {
-        setCategoriasList(sortCategorias(cSnap.docs.map(d => ({ id: d.id, ...d.data() }))));
+        const unicos = await limpiarDuplicadosCategorias(cSnap.docs);
+        // Asegurar que Textil exista en Firestore y en la lista
+        const tieneTextil = unicos.some(c => (c.nombre || "").trim().toLowerCase() === "textil");
+        if (!tieneTextil) {
+          try {
+            await setDoc(doc(db, "auditoria_categorias", "cat_textil"), { nombre: "Textil" }, { merge: true });
+            unicos.push({ id: "cat_textil", nombre: "Textil" });
+          } catch (e) {
+            console.warn("No se pudo autoverificar Textil:", e);
+          }
+        }
+        setCategoriasList(sortCategorias(unicos));
       }
 
-      // Cargar sectores
+      // Cargar sectores y diseño del mapa
       const sSnap = await getDocs(collection(db, "auditoria_sectores"));
+      const mapaDoc = sSnap.docs.find(d => d.id === "_diseno_mapa_");
+      if (mapaDoc && Array.isArray(mapaDoc.data()?.elementos)) {
+        setElementosMapa(mapaDoc.data().elementos);
+      }
       if (sSnap.empty) {
         for (const sec of DEFAULT_SECTORES_BOTILLERIA) {
           await addDoc(collection(db, "auditoria_sectores"), sec);
         }
         const sSnapNew = await getDocs(collection(db, "auditoria_sectores"));
-        setSectores(sSnapNew.docs.map(d => ({ id: d.id, ...d.data() })));
+        const unicosSec = await limpiarDuplicadosSectores(sSnapNew.docs);
+        setSectores(unicosSec);
       } else {
-        setSectores(sSnap.docs.map(d => ({ id: d.id, ...d.data() })));
+        const unicosSec = await limpiarDuplicadosSectores(sSnap.docs);
+        setSectores(unicosSec);
       }
     } catch (error) {
       console.error("Error al cargar datos:", error);
@@ -342,23 +455,143 @@ export default function AuditoriaPage({ onBackToSelector }) {
   };
 
   const recargarCategorias = async () => {
-    const cSnap = await getDocs(collection(db, "auditoria_categorias"));
-    setCategoriasList(sortCategorias(cSnap.docs.map(d => ({ id: d.id, ...d.data() }))));
+    try {
+      const cSnap = await getDocs(collection(db, "auditoria_categorias"));
+      const unicos = await limpiarDuplicadosCategorias(cSnap.docs);
+      const tieneTextil = unicos.some(c => (c.nombre || "").trim().toLowerCase() === "textil");
+      if (!tieneTextil) {
+        try {
+          await setDoc(doc(db, "auditoria_categorias", "cat_textil"), { nombre: "Textil" }, { merge: true });
+          unicos.push({ id: "cat_textil", nombre: "Textil" });
+        } catch (e) {
+          console.warn(e);
+        }
+      }
+      setCategoriasList(sortCategorias(unicos));
+    } catch (err) {
+      console.error("Error al recargar categorias:", err);
+    }
   };
 
   const recargarSectores = async () => {
     try {
       const sSnap = await getDocs(collection(db, "auditoria_sectores"));
-      setSectores(sSnap.docs.map(d => ({ id: d.id, ...d.data() })));
+      const mapaDoc = sSnap.docs.find(d => d.id === "_diseno_mapa_");
+      if (mapaDoc && Array.isArray(mapaDoc.data()?.elementos)) {
+        setElementosMapa(mapaDoc.data().elementos);
+      }
+      const unicos = await limpiarDuplicadosSectores(sSnap.docs);
+      setSectores(unicos);
     } catch (err) {
       console.error("Error al recargar sectores:", err);
     }
   };
 
+  // Ubicaciones de góndolas y pasillos configurados en el mapa interactivo
+  const ubicacionesGondolasMapa = useMemo(() => {
+    if (!elementosMapa || !Array.isArray(elementosMapa)) return [];
+    const mapaGondolas = new Map();
+    elementosMapa.forEach(el => {
+      if (el.tipo === "linea") return;
+      const seccion = (el.seccion || "").trim();
+
+      // Caso 1: Góndola asignada directa (ej: "Góndola Carnicería 1")
+      if (el.tipoUbicacion === "gondola" || el.gondola) {
+        const nomGondola = (el.gondola || el.codigo || el.nombre || "").trim();
+        if (nomGondola) {
+          const key = `${normalizeText(seccion)}_${normalizeText(nomGondola)}`;
+          if (!mapaGondolas.has(key)) {
+            mapaGondolas.set(key, {
+              id: `map_${el.id}`,
+              nombre: nomGondola,
+              tipo: "Góndola",
+              seccion: seccion,
+              gondola: nomGondola,
+              gondolaNombre: el.nombre || "",
+              elemId: el.id
+            });
+          }
+        }
+        return;
+      }
+
+      // Caso 2: Pasillo con código y lado
+      const rawPasillo = el.pasillo || extraerCodigoPasillo(el.nombre || el.codigo || "");
+      const cod = rawPasillo ? formatearCodigoPasillo(rawPasillo) : null;
+      const lado = el.lado || "Único";
+      if (!cod && !el.nombre) return;
+
+      // Formato canónico: ej. "Pasillo 9-D Derecho", "Pasillo 9-D Izquierdo", o "Pasillo 9-D"
+      let label = cod 
+        ? `Pasillo ${cod}${lado && lado !== "Único" ? ` ${lado}` : ""}` 
+        : (el.nombre || "").trim();
+
+      const key = `${normalizeText(seccion)}_${normalizeText(label)}`;
+      if (!mapaGondolas.has(key)) {
+        mapaGondolas.set(key, {
+          id: `map_${el.id}`,
+          nombre: label,
+          tipo: "Pasillo",
+          seccion: seccion,
+          pasillo: cod,
+          lado: lado,
+          gondolaNombre: el.nombre || "",
+          elemId: el.id
+        });
+      }
+    });
+    return Array.from(mapaGondolas.values());
+  }, [elementosMapa]);
+
   const sectoresDeCategoria = useMemo(() => {
     if (!categoria) return [];
-    return sectores.filter(s => normalizeText(s.seccion) === normalizeText(categoria));
-  }, [sectores, categoria]);
+    const catNorm = normalizeText(categoria);
+
+    // Góndolas y pasillos del mapa interactivo para esta sección
+    const delMapa = ubicacionesGondolasMapa.filter(s => normalizeText(s.seccion) === catNorm);
+    // Sectores creados en Firestore para esta sección
+    const delSectores = sectores.filter(s => normalizeText(s.seccion) === catNorm);
+
+    // Combinar evitando nombres duplicados
+    const mapaNombres = new Map();
+    delMapa.forEach(item => {
+      mapaNombres.set(normalizeText(item.nombre), { ...item, origen: "mapa" });
+    });
+    delSectores.forEach(item => {
+      const k = normalizeText(item.nombre);
+      const isGondola = (item.tipo || "").toLowerCase().includes("gondola") || item.nombre.toLowerCase().includes("gondola");
+      mapaNombres.set(k, {
+        id: item.id,
+        nombre: item.nombre,
+        seccion: item.seccion,
+        tipo: isGondola ? "Góndola" : (item.tipo || "Pasillo"),
+        origen: "firestore",
+        firestoreId: item.id
+      });
+    });
+
+    return Array.from(mapaNombres.values()).sort((a, b) => a.nombre.localeCompare(b.nombre, "es", { numeric: true }));
+  }, [sectores, categoria, ubicacionesGondolasMapa]);
+
+  // Siguiente número correlativo de góndola para la categoría seleccionada (ej: "Góndola Carnicería 1", "2"...)
+  const siguienteGondolaCategoria = useMemo(() => {
+    if (!categoria) return 1;
+    let maxNum = 0;
+    sectoresDeCategoria.forEach(s => {
+      if (s.tipo === "Góndola" || s.nombre.toLowerCase().includes("gondola")) {
+        const match = s.nombre.match(/(\d+)/);
+        if (match) {
+          const n = parseInt(match[1], 10);
+          if (n > maxNum) maxNum = n;
+        }
+      }
+    });
+    return maxNum + 1;
+  }, [categoria, sectoresDeCategoria]);
+
+  // Filtro de tipo en el modal de producto ("Todas" | "Pasillos" | "Góndolas")
+  const [filtroTipoUbicacionModal, setFiltroTipoUbicacionModal] = useState("Todas");
+  const [inputNuevaUbicacionModal, setInputNuevaUbicacionModal] = useState("");
 
   // Si el nombre del producto contiene palabras clave presentes en los productos de un pasillo
   const sectorSugeridoPorNombre = useMemo(() => {
@@ -376,52 +609,69 @@ export default function AuditoriaPage({ onBackToSelector }) {
     return null;
   }, [nombre, categoria, sectoresDeCategoria]);
 
-  // Sugerencias de pasillos (máximo 5, no estricto con acentos)
+  // Sugerencias de pasillos y góndolas según tipo seleccionado
   const sugerenciasUbicacion = useMemo(() => {
     if (!categoria) return [];
     const term = normalizeText(ubicacion.trim());
 
+    // Filtrar por pestaña de tipo (Todas / Pasillos / Góndolas)
+    let base = sectoresDeCategoria;
+    if (filtroTipoUbicacionModal === "Pasillos") {
+      base = base.filter(s => s.tipo === "Pasillo" || (!s.tipo && !s.nombre.toLowerCase().includes("gondola")));
+    } else if (filtroTipoUbicacionModal === "Góndolas") {
+      base = base.filter(s => s.tipo === "Góndola" || s.nombre.toLowerCase().includes("gondola"));
+    }
+
     if (!term) {
       const lista = [];
-      if (sectorSugeridoPorNombre) {
+      if (sectorSugeridoPorNombre && (filtroTipoUbicacionModal === "Todas" || (filtroTipoUbicacionModal === "Pasillos" && sectorSugeridoPorNombre.sector.tipo === "Pasillo") || (filtroTipoUbicacionModal === "Góndolas" && sectorSugeridoPorNombre.sector.tipo === "Góndola"))) {
         lista.push(sectorSugeridoPorNombre.sector);
       }
-      for (const s of sectoresDeCategoria) {
+      for (const s of base) {
         if (!lista.some(x => x.id === s.id)) {
           lista.push(s);
         }
       }
-      return lista.slice(0, 5);
+      return lista.slice(0, 15);
     }
 
-    // Coincidencia con nombre del sector (ej: "13" -> "Pasillo 13-D")
-    const coincidenNombre = sectoresDeCategoria.filter(s => 
+    // Coincidencia con nombre del sector
+    const coincidenNombre = base.filter(s => 
       normalizeText(s.nombre).includes(term)
     );
 
     // Coincidencia con productos registrados en el sector
-    const coincidenItems = sectoresDeCategoria.filter(s => {
+    const coincidenItems = base.filter(s => {
       if (coincidenNombre.some(c => c.id === s.id)) return false;
       const items = Array.isArray(s.items) ? s.items : (Array.isArray(s.productos) ? s.productos : []);
       return items.some(it => normalizeText(it).includes(term));
     });
 
-    return [...coincidenNombre, ...coincidenItems].slice(0, 5);
-  }, [ubicacion, categoria, sectoresDeCategoria, sectorSugeridoPorNombre]);
+    return [...coincidenNombre, ...coincidenItems].slice(0, 15);
+  }, [ubicacion, categoria, sectoresDeCategoria, sectorSugeridoPorNombre, filtroTipoUbicacionModal]);
 
-  // Verifica si el texto actual coincide exactamente con algún pasillo existente
+  // Verifica si el texto actual coincide exactamente con algún pasillo o góndola existente
   const ubicacionExiste = useMemo(() => {
     const term = normalizeText(ubicacion.trim());
     if (!term) return true;
     return sectoresDeCategoria.some(s => normalizeText(s.nombre) === term);
   }, [ubicacion, sectoresDeCategoria]);
 
-  // Agregar nuevo pasillo directamente si no existe
-  const handleCrearPasilloRapido = async (pasilloNombre) => {
-    const clean = (pasilloNombre || ubicacion).trim();
+  // Agregar nueva góndola o pasillo directamente a Firestore
+  const handleCrearUbicacionRapida = async (nombreUbi, tipo = "Góndola") => {
+    const clean = (nombreUbi || inputNuevaUbicacionModal || ubicacion).trim();
     if (!clean) return;
     if (!categoria) {
       toast.error("Selecciona una categoría primero");
+      return;
+    }
+
+    const normClean = normalizeText(clean);
+    const secExistente = sectoresDeCategoria.find(s => normalizeText(s.nombre) === normClean);
+    if (secExistente) {
+      setUbicacion(clean);
+      setInputNuevaUbicacionModal("");
+      setUbicacionInputFocused(false);
       return;
     }
 
@@ -429,19 +679,48 @@ export default function AuditoriaPage({ onBackToSelector }) {
       const nuevo = {
         nombre: clean,
         seccion: categoria,
-        tipo: clean.toLowerCase().includes("pared") ? "Pared" : "Pasillo",
+        tipo: tipo,
         items: nombre.trim() ? [nombre.trim()] : [],
         productos: nombre.trim() ? [nombre.trim()] : [],
         createdAt: serverTimestamp()
       };
       await addDoc(collection(db, "auditoria_sectores"), nuevo);
       setUbicacion(clean);
+      setInputNuevaUbicacionModal("");
       setUbicacionInputFocused(false);
-      toast.success(`Pasillo "${clean}" agregado a ${categoria}`);
+      toast.success(`${tipo} "${clean}" agregada a ${categoria}`);
       await recargarSectores();
     } catch (err) {
-      console.error("Error al crear pasillo rápido:", err);
-      toast.error("Error al agregar el pasillo");
+      console.error("Error al crear ubicación rápida:", err);
+      toast.error("Error al agregar la ubicación");
+    }
+  };
+
+  // Eliminar góndola o pasillo directamente desde el modal
+  const handleEliminarSectorModal = async (sec) => {
+    if (!sec) return;
+    if (!window.confirm(`¿Seguro que deseas eliminar la ubicación "${sec.nombre}" de ${categoria}?`)) return;
+    try {
+      if (sec.firestoreId) {
+        await deleteDoc(doc(db, "auditoria_sectores", sec.firestoreId));
+      } else {
+        const secNorm = normalizeText(categoria);
+        const match = sectores.find(s => 
+          normalizeText(s.nombre) === normalizeText(sec.nombre) && 
+          normalizeText(s.seccion) === secNorm
+        );
+        if (match) {
+          await deleteDoc(doc(db, "auditoria_sectores", match.id));
+        }
+      }
+      if (ubicacion === sec.nombre) {
+        setUbicacion("");
+      }
+      toast.success(`"${sec.nombre}" eliminada`);
+      await recargarSectores();
+    } catch (err) {
+      console.error(err);
+      toast.error("Error al eliminar la ubicación");
     }
   };
 
@@ -506,6 +785,30 @@ export default function AuditoriaPage({ onBackToSelector }) {
     resetForm();
     setScanFeedback(null);
     setModalOpen(true);
+  };
+
+  const abrirNuevoConUbicacion = (nuevaUbi = "", nuevaCat = "") => {
+    resetForm();
+    setScanFeedback(null);
+    if (nuevaUbi) setUbicacion(nuevaUbi);
+    if (nuevaCat) setCategoria(nuevaCat);
+    setModalOpen(true);
+  };
+
+  const handleActualizarProductoUbicacion = async (prodId, nuevaUbi, nuevaCat) => {
+    try {
+      const updateData = {
+        ubicacion: nuevaUbi || "",
+        updatedAt: serverTimestamp()
+      };
+      if (nuevaCat) updateData.categoria = nuevaCat;
+      await updateDoc(doc(db, "auditoria_productos", prodId), updateData);
+      setProductos(prev => prev.map(p => p.id === prodId ? { ...p, ...updateData } : p));
+      toast.success(nuevaUbi ? `Producto asignado a ${nuevaUbi}` : "Producto desvinculado de la góndola");
+    } catch (e) {
+      console.error("Error al actualizar ubicación:", e);
+      toast.error("Error al actualizar ubicación");
+    }
   };
 
   const abrirEditar = (prod) => {
@@ -833,8 +1136,8 @@ export default function AuditoriaPage({ onBackToSelector }) {
     }
   };
 
-  const guardarProducto = async (e) => {
-    e.preventDefault();
+  const guardarProducto = async (e, irAlMapa = false) => {
+    if (e && e.preventDefault) e.preventDefault();
     if (!nombre.trim() || !ean.trim() || !sku.trim()) {
       toast.error("El nombre, el EAN y el SKU son obligatorios");
       return;
@@ -884,17 +1187,35 @@ export default function AuditoriaPage({ onBackToSelector }) {
         updatedAt: serverTimestamp()
       };
 
+      let productoGuardadoId = null;
+
       if (editando) {
         await updateDoc(doc(db, "auditoria_productos", editando.id), datos);
+        productoGuardadoId = editando.id;
         toast.success("Producto actualizado");
         setModalOpen(false);
         setScanFeedback(null);
-        resetForm();
       } else {
         datos.createdAt = serverTimestamp();
-        await addDoc(collection(db, "auditoria_productos"), datos);
-        toast.success("¡Producto agregado! Puedes continuar agregando.");
+        const docRef = await addDoc(collection(db, "auditoria_productos"), datos);
+        productoGuardadoId = docRef.id;
+        toast.success("¡Producto agregado!");
         setScanFeedback(null);
+        if (!irAlMapa) {
+          resetForm();
+        }
+      }
+
+      // Si el usuario eligió "Guardar y Ver en Mapa"
+      if (irAlMapa && ubicacion.trim()) {
+        const prodFoco = {
+          id: productoGuardadoId,
+          ...datos,
+          seccion: categoria
+        };
+        setModalOpen(false);
+        setActiveTab("mapa");
+        setProductoEnfocadoMapa(prodFoco);
         resetForm();
       }
 
@@ -1052,7 +1373,18 @@ export default function AuditoriaPage({ onBackToSelector }) {
     pageNumbers.push(i);
   }
 
-  const uniqueCategorias = sortCategorias(Array.from(new Map(categoriasList.map(c => [c.nombre, c])).values()));
+  const uniqueCategorias = useMemo(() => {
+    const mapa = new Map();
+    for (const c of categoriasList) {
+      const nom = (c?.nombre || "").trim();
+      const norm = nom.toLowerCase();
+      if (!norm) continue;
+      if (!mapa.has(norm)) {
+        mapa.set(norm, { ...c, nombre: nom });
+      }
+    }
+    return sortCategorias(Array.from(mapa.values()));
+  }, [categoriasList]);
 
   if (loading || !fontsReady) {
     return (
@@ -1743,6 +2075,10 @@ export default function AuditoriaPage({ onBackToSelector }) {
             onVerProducto={(prod) => {
               abrirEditar(prod);
             }}
+            onDisenoGuardado={setElementosMapa}
+            onRecargarSectores={recargarSectores}
+            onActualizarProductoUbicacion={handleActualizarProductoUbicacion}
+            onCrearProductoConUbicacion={abrirNuevoConUbicacion}
           />
         </div>
       ) : (
@@ -1919,6 +2255,259 @@ export default function AuditoriaPage({ onBackToSelector }) {
                   </div>
                 </div>
 
+                {/* Categoría y Ubicación (Antes del precio y oferta según solicitud) */}
+                <div className="grid grid-cols-2 gap-4">
+                  <div>
+                    <label className={`block text-xs font-bold uppercase tracking-wider ${t.textSecondary} mb-1`}>Categoría</label>
+                    <div className="relative group">
+                      <span className="material-symbols-outlined text-[17px] text-purple-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none transition-colors group-hover:text-purple-300">
+                        category
+                      </span>
+                      <select 
+                        value={categoria}
+                        onChange={(e) => setCategoria(e.target.value)}
+                        className={`w-full pl-9 pr-9 py-2.5 rounded-xl ${t.bgInput} border ${t.border} ${t.text} focus:outline-none focus:border-purple-500 hover:border-purple-500/50 transition-all appearance-none cursor-pointer shadow-inner`}
+                      >
+                        <option value="" className="bg-slate-900 text-slate-400">Selecciona categoría...</option>
+                        {uniqueCategorias.map(cat => (
+                          <option key={cat.id} value={cat.nombre} className="bg-slate-900 text-slate-100 py-1.5">{cat.nombre}</option>
+                        ))}
+                      </select>
+                      <span className="material-symbols-outlined text-[18px] text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none transition-transform group-hover:text-white">
+                        unfold_more
+                      </span>
+                    </div>
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className={`block text-xs font-bold uppercase tracking-wider ${t.textSecondary}`}>
+                        Ubicación
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        {ubicacion.trim() && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setProductoEnfocadoMapa({
+                                id: editando?.id || "temp",
+                                nombre: nombre.trim() || "Producto",
+                                categoria: categoria,
+                                seccion: categoria,
+                                ubicacion: ubicacion.trim()
+                              });
+                              setActiveTab("mapa");
+                              setModalOpen(false);
+                            }}
+                            className="px-2 py-0.5 rounded-lg bg-purple-500/20 text-purple-300 hover:bg-purple-500/30 border border-purple-500/30 text-[10px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                            title="Ver esta ubicación en el mapa interactivo ahora"
+                          >
+                            <span className="material-symbols-outlined text-[13px]">map</span>
+                            Ver en Mapa
+                          </button>
+                        )}
+                        {categoria && (
+                          <span className="text-[10px] text-purple-400 font-semibold">
+                            {sugerenciasUbicacion.length > 0 ? `Sugeridos para ${categoria} (máx 5)` : `Sin pasillos en ${categoria}`}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="relative">
+                      <input 
+                        type="text"
+                        value={ubicacion}
+                        onFocus={() => setUbicacionInputFocused(true)}
+                        onBlur={() => setTimeout(() => setUbicacionInputFocused(false), 250)}
+                        onChange={(e) => setUbicacion(e.target.value)}
+                        className={`w-full px-4 py-2.5 rounded-xl ${t.bgInput} border ${t.border} ${t.text} focus:outline-none focus:border-purple-500 transition-colors`}
+                        placeholder="Ej: Pasillo 13-D, Pared..."
+                      />
+
+                      {/* Dropdown flotante con autocompletado si está enfocado */}
+                      {ubicacionInputFocused && (sugerenciasUbicacion.length > 0 || (!ubicacionExiste && ubicacion.trim())) && (
+                        <div className="absolute left-0 right-0 top-full mt-1.5 z-50 bg-slate-900 border border-purple-500/50 rounded-xl shadow-2xl overflow-hidden backdrop-blur-md animate-fadeIn">
+                          {sugerenciasUbicacion.length > 0 && (
+                            <div className="divide-y divide-white/5 max-h-48 overflow-y-auto">
+                              {sugerenciasUbicacion.map(sec => {
+                                const isSelected = normalizeText(ubicacion) === normalizeText(sec.nombre);
+                                return (
+                                  <button
+                                    key={sec.id}
+                                    type="button"
+                                    onMouseDown={(e) => {
+                                      e.preventDefault();
+                                      setUbicacion(sec.nombre);
+                                      setUbicacionInputFocused(false);
+                                    }}
+                                    className={`w-full px-3 py-2 text-left hover:bg-purple-600/25 transition-colors flex items-center justify-between gap-2 text-xs group ${
+                                      isSelected ? "bg-purple-600/30 text-purple-300 font-bold" : "text-slate-200"
+                                    }`}
+                                  >
+                                    <div className="flex items-center gap-2 truncate">
+                                      <span className="material-symbols-outlined text-purple-400" style={{ fontSize: 16 }}>
+                                        meeting_room
+                                      </span>
+                                      <span className="truncate">{sec.nombre}</span>
+                                    </div>
+                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 text-slate-400 group-hover:text-purple-300">
+                                      {sec.tipo || "Pasillo"}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {!ubicacionExiste && ubicacion.trim() && (
+                            <button
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                handleCrearUbicacionRapida(ubicacion.trim(), "Pasillo");
+                              }}
+                              className="w-full px-3 py-2.5 text-left bg-purple-600/20 hover:bg-purple-600/35 border-t border-purple-500/30 transition-colors flex items-center gap-2 text-xs font-bold text-purple-300"
+                            >
+                              <span className="material-symbols-outlined text-purple-400" style={{ fontSize: 18 }}>
+                                add_circle
+                              </span>
+                              <span>Agregar <strong>"{ubicacion.trim()}"</strong> a pasillos de {categoria}</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Banner si el nombre del producto sugiere un pasillo específico */}
+                    {sectorSugeridoPorNombre && ubicacion !== sectorSugeridoPorNombre.sector.nombre && (
+                      <div className="mt-2 p-2 rounded-lg bg-purple-500/10 border border-purple-500/20 flex items-center justify-between text-xs">
+                        <span className="text-purple-300 flex items-center gap-1.5 truncate mr-2">
+                          <span className="material-symbols-outlined text-purple-400 flex-shrink-0" style={{ fontSize: 16 }}>lightbulb</span>
+                          <span className="truncate">Sugerido por nombre: <strong>{sectorSugeridoPorNombre.sector.nombre}</strong> ({sectorSugeridoPorNombre.coincidencia})</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setUbicacion(sectorSugeridoPorNombre.sector.nombre)}
+                          className="px-2 py-0.5 bg-purple-600 hover:bg-purple-500 text-white rounded text-[11px] font-bold flex-shrink-0"
+                        >
+                          Usar
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Selector de filtro de Tipo: Todas, Pasillos, Góndolas */}
+                    <div className="flex items-center justify-between gap-1.5 mt-2.5 pb-1 border-b border-white/5">
+                      <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">Filtrar ubicaciones:</span>
+                      <div className="flex bg-slate-900/90 p-0.5 rounded-lg border border-white/10 text-[10px]">
+                        {["Todas", "Pasillos", "Góndolas"].map(tipoTab => (
+                          <button
+                            key={tipoTab}
+                            type="button"
+                            onClick={() => setFiltroTipoUbicacionModal(tipoTab)}
+                            className={`px-2 py-0.5 rounded-md font-bold transition-all ${
+                              filtroTipoUbicacionModal === tipoTab
+                                ? "bg-purple-600 text-white shadow-sm font-black"
+                                : "text-slate-400 hover:text-white"
+                            }`}
+                          >
+                            {tipoTab === "Pasillos" ? "🚪 Pasillos" : (tipoTab === "Góndolas" ? "🛒 Góndolas" : "Todas")}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Botón rápido para crear la siguiente góndola correlativa */}
+                    {categoria && (
+                      <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                        <button
+                          type="button"
+                          onClick={() => handleCrearUbicacionRapida(`Góndola ${categoria} ${siguienteGondolaCategoria}`, "Góndola")}
+                          className="px-2.5 py-1 rounded-lg text-xs font-bold border border-dashed border-emerald-500/60 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 transition-all flex items-center gap-1 shadow-sm active:scale-95 cursor-pointer"
+                          title={`Crear y asignar "Góndola ${categoria} ${siguienteGondolaCategoria}"`}
+                        >
+                          <span className="material-symbols-outlined text-[15px]">add_circle</span>
+                          <span>+ Góndola {categoria} {siguienteGondolaCategoria}</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Input rápido para agregar cualquier pasillo o góndola con nombre personalizado */}
+                    <div className="flex items-center gap-1.5 mt-2">
+                      <input
+                        type="text"
+                        value={inputNuevaUbicacionModal}
+                        onChange={(e) => setInputNuevaUbicacionModal(e.target.value)}
+                        placeholder={`Crear góndola o pasillo en ${categoria || 'sección'}...`}
+                        className={`flex-1 px-3 py-1.5 rounded-lg ${t.bgInput} border ${t.border} text-xs ${t.text} focus:outline-none focus:border-purple-500`}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            if (inputNuevaUbicacionModal.trim()) {
+                              const esGondola = inputNuevaUbicacionModal.toLowerCase().includes("gondola") || filtroTipoUbicacionModal === "Góndolas";
+                              handleCrearUbicacionRapida(inputNuevaUbicacionModal.trim(), esGondola ? "Góndola" : "Pasillo");
+                            }
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        disabled={!inputNuevaUbicacionModal.trim()}
+                        onClick={() => {
+                          const esGondola = inputNuevaUbicacionModal.toLowerCase().includes("gondola") || filtroTipoUbicacionModal === "Góndolas";
+                          handleCrearUbicacionRapida(inputNuevaUbicacionModal.trim(), esGondola ? "Góndola" : "Pasillo");
+                        }}
+                        className="px-3 py-1.5 bg-purple-600 hover:bg-purple-500 disabled:opacity-40 text-white rounded-lg text-xs font-bold shrink-0 transition-colors cursor-pointer"
+                      >
+                        + Agregar
+                      </button>
+                    </div>
+
+                    {/* Pastillas de ubicaciones (Góndolas y Pasillos) con botón para quitar/eliminar */}
+                    <div className="flex flex-wrap items-center gap-1.5 mt-2 max-h-36 overflow-y-auto pr-1">
+                      {sugerenciasUbicacion.map(sec => {
+                        const activo = normalizeText(ubicacion) === normalizeText(sec.nombre);
+                        return (
+                          <div
+                            key={sec.id || sec.nombre}
+                            className={`inline-flex items-center rounded-lg text-xs font-semibold border transition-all ${
+                              activo
+                                ? "bg-purple-600 text-white border-purple-400 shadow-sm"
+                                : `${t.bgCard} ${t.border} ${t.textSecondary} hover:text-purple-300 hover:border-purple-500/40`
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setUbicacion(sec.nombre)}
+                              className="px-2.5 py-1 text-left cursor-pointer"
+                            >
+                              {sec.nombre}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleEliminarSectorModal(sec);
+                              }}
+                              className={`px-1.5 py-1 text-[11px] rounded-r-lg transition-colors hover:bg-red-500/20 hover:text-red-400 ${
+                                activo ? "text-white/80" : "text-slate-500"
+                              }`}
+                              title={`Eliminar "${sec.nombre}"`}
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        );
+                      })}
+
+                      {sugerenciasUbicacion.length === 0 && categoria && (
+                        <p className="text-[11px] text-slate-500 py-1 italic">
+                          No hay ubicaciones registradas con ese filtro. ¡Crea una arriba!
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
                 {/* Precio Normal, Marca y Precio Oferta */}
                 <div className="grid grid-cols-2 gap-4">
                   <div>
@@ -2028,152 +2617,6 @@ export default function AuditoriaPage({ onBackToSelector }) {
                   );
                 })()}
 
-                <div className="grid grid-cols-2 gap-4">
-                  <div>
-                    <label className={`block text-xs font-bold uppercase tracking-wider ${t.textSecondary} mb-1`}>Categoría</label>
-                    <div className="relative">
-                      <select 
-                        value={categoria}
-                        onChange={(e) => setCategoria(e.target.value)}
-                        className={`w-full px-4 py-2.5 rounded-xl ${t.bgInput} border ${t.border} ${t.text} focus:outline-none focus:border-purple-500 transition-colors appearance-none`}
-                      >
-                        <option value="">Selecciona...</option>
-                        {uniqueCategorias.map(cat => (
-                          <option key={cat.id} value={cat.nombre}>{cat.nombre}</option>
-                        ))}
-                      </select>
-                      <span className="material-symbols-outlined absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-slate-500">
-                        expand_more
-                      </span>
-                    </div>
-                  </div>
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className={`block text-xs font-bold uppercase tracking-wider ${t.textSecondary}`}>
-                        Ubicación
-                      </label>
-                      {categoria && (
-                        <span className="text-[10px] text-purple-400 font-semibold">
-                          {sugerenciasUbicacion.length > 0 ? `Sugeridos para ${categoria} (máx 5)` : `Sin pasillos en ${categoria}`}
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="relative">
-                      <input 
-                        type="text"
-                        value={ubicacion}
-                        onFocus={() => setUbicacionInputFocused(true)}
-                        onBlur={() => setTimeout(() => setUbicacionInputFocused(false), 250)}
-                        onChange={(e) => setUbicacion(e.target.value)}
-                        className={`w-full px-4 py-2.5 rounded-xl ${t.bgInput} border ${t.border} ${t.text} focus:outline-none focus:border-purple-500 transition-colors`}
-                        placeholder="Ej: Pasillo 13-D, Pared..."
-                      />
-
-                      {/* Dropdown flotante con autocompletado si está enfocado */}
-                      {ubicacionInputFocused && (sugerenciasUbicacion.length > 0 || (!ubicacionExiste && ubicacion.trim())) && (
-                        <div className="absolute left-0 right-0 top-full mt-1.5 z-50 bg-slate-900 border border-purple-500/50 rounded-xl shadow-2xl overflow-hidden backdrop-blur-md animate-fadeIn">
-                          {sugerenciasUbicacion.length > 0 && (
-                            <div className="divide-y divide-white/5 max-h-48 overflow-y-auto">
-                              {sugerenciasUbicacion.map(sec => {
-                                const isSelected = normalizeText(ubicacion) === normalizeText(sec.nombre);
-                                return (
-                                  <button
-                                    key={sec.id}
-                                    type="button"
-                                    onMouseDown={(e) => {
-                                      e.preventDefault();
-                                      setUbicacion(sec.nombre);
-                                      setUbicacionInputFocused(false);
-                                    }}
-                                    className={`w-full px-3 py-2 text-left hover:bg-purple-600/25 transition-colors flex items-center justify-between gap-2 text-xs group ${
-                                      isSelected ? "bg-purple-600/30 text-purple-300 font-bold" : "text-slate-200"
-                                    }`}
-                                  >
-                                    <div className="flex items-center gap-2 truncate">
-                                      <span className="material-symbols-outlined text-purple-400" style={{ fontSize: 16 }}>
-                                        meeting_room
-                                      </span>
-                                      <span className="truncate">{sec.nombre}</span>
-                                    </div>
-                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 text-slate-400 group-hover:text-purple-300">
-                                      {sec.tipo || "Pasillo"}
-                                    </span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          )}
-
-                          {!ubicacionExiste && ubicacion.trim() && (
-                            <button
-                              type="button"
-                              onMouseDown={(e) => {
-                                e.preventDefault();
-                                handleCrearPasilloRapido(ubicacion.trim());
-                              }}
-                              className="w-full px-3 py-2.5 text-left bg-purple-600/20 hover:bg-purple-600/35 border-t border-purple-500/30 transition-colors flex items-center gap-2 text-xs font-bold text-purple-300"
-                            >
-                              <span className="material-symbols-outlined text-purple-400" style={{ fontSize: 18 }}>
-                                add_circle
-                              </span>
-                              <span>Agregar <strong>"{ubicacion.trim()}"</strong> a pasillos de {categoria}</span>
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Banner si el nombre del producto sugiere un pasillo específico */}
-                    {sectorSugeridoPorNombre && ubicacion !== sectorSugeridoPorNombre.sector.nombre && (
-                      <div className="mt-2 p-2 rounded-lg bg-purple-500/10 border border-purple-500/20 flex items-center justify-between text-xs">
-                        <span className="text-purple-300 flex items-center gap-1.5 truncate mr-2">
-                          <span className="material-symbols-outlined text-purple-400 flex-shrink-0" style={{ fontSize: 16 }}>lightbulb</span>
-                          <span className="truncate">Sugerido por nombre: <strong>{sectorSugeridoPorNombre.sector.nombre}</strong> ({sectorSugeridoPorNombre.coincidencia})</span>
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setUbicacion(sectorSugeridoPorNombre.sector.nombre)}
-                          className="px-2 py-0.5 bg-purple-600 hover:bg-purple-500 text-white rounded text-[11px] font-bold flex-shrink-0"
-                        >
-                          Usar
-                        </button>
-                      </div>
-                    )}
-
-                    {/* Pastillas de sugerencias rápidas (máximo 5) */}
-                    <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                      {sugerenciasUbicacion.map(sec => (
-                        <button
-                          key={sec.id}
-                          type="button"
-                          onClick={() => setUbicacion(sec.nombre)}
-                          className={`px-2.5 py-1 rounded-lg text-xs font-semibold border transition-all ${
-                            normalizeText(ubicacion) === normalizeText(sec.nombre)
-                              ? "bg-purple-600 text-white border-purple-400 shadow-sm"
-                              : `${t.bgCard} ${t.border} ${t.textSecondary} hover:text-purple-300 hover:border-purple-500/40`
-                          }`}
-                        >
-                          {sec.nombre}
-                        </button>
-                      ))}
-
-                      {/* Si escribió algo que no existe en los pasillos de la categoría, permitir agregarlo con un clic */}
-                      {!ubicacionExiste && ubicacion.trim() && (
-                        <button
-                          type="button"
-                          onClick={() => handleCrearPasilloRapido(ubicacion.trim())}
-                          className="px-2.5 py-1 rounded-lg text-xs font-bold border border-dashed border-purple-500/60 bg-purple-500/15 text-purple-300 hover:bg-purple-500/25 transition-all flex items-center gap-1"
-                          title={`Agregar "${ubicacion.trim()}" como nuevo pasillo para ${categoria}`}
-                        >
-                          <span className="material-symbols-outlined" style={{ fontSize: 14 }}>add</span>
-                          <span>Agregar "{ubicacion.trim()}"</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
               </form>
             </div>
 
@@ -2194,32 +2637,44 @@ export default function AuditoriaPage({ onBackToSelector }) {
                 <div />
               )}
               
-              <div className="flex gap-3">
+              <div className="flex flex-wrap items-center gap-2">
                 <button 
                   type="button"
                   onClick={() => { setModalOpen(false); setScanFeedback(null); }}
-                  className={`px-5 py-2.5 rounded-xl font-semibold ${t.textSecondary} hover:text-white transition-colors`}
+                  className={`px-4 py-2.5 rounded-xl font-semibold ${t.textSecondary} hover:text-white transition-colors text-sm`}
                 >
                   Cancelar
                 </button>
+                {ubicacion.trim() && (
+                  <button 
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={(e) => guardarProducto(e, true)}
+                    className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl shadow-lg shadow-emerald-600/30 transition-all disabled:opacity-50 flex items-center gap-1.5 text-sm cursor-pointer"
+                    title="Guardar y localizar inmediatamente en el mapa"
+                  >
+                    <span className="material-symbols-outlined" style={{ fontSize: 18 }}>explore</span>
+                    <span>Guardar y Ver en Mapa</span>
+                  </button>
+                )}
                 <button 
                   form="prodForm"
                   type="submit"
-                disabled={isSubmitting}
-                className="px-6 py-2.5 bg-purple-600 hover:bg-purple-500 text-white font-bold rounded-xl shadow-lg shadow-purple-500/30 transition-all disabled:opacity-50 flex items-center gap-2"
-              >
-                {isSubmitting ? (
-                  <>
-                    <span className="material-symbols-outlined animate-spin" style={{ fontSize: 20 }}>refresh</span>
-                    Guardando...
-                  </>
-                ) : (
-                  <>
-                    <span className="material-symbols-outlined" style={{ fontSize: 20 }}>save</span>
-                    Guardar Producto
-                  </>
-                )}
-              </button>
+                  disabled={isSubmitting}
+                  className="px-6 py-2.5 bg-purple-600 hover:bg-purple-500 text-white font-bold rounded-xl shadow-lg shadow-purple-500/30 transition-all disabled:opacity-50 flex items-center gap-2 text-sm cursor-pointer"
+                >
+                  {isSubmitting ? (
+                    <>
+                      <span className="material-symbols-outlined animate-spin" style={{ fontSize: 18 }}>refresh</span>
+                      Guardando...
+                    </>
+                  ) : (
+                    <>
+                      <span className="material-symbols-outlined" style={{ fontSize: 18 }}>save</span>
+                      Guardar Producto
+                    </>
+                  )}
+                </button>
               </div>
             </div>
           </div>
@@ -2227,7 +2682,7 @@ export default function AuditoriaPage({ onBackToSelector }) {
       )}
       {manageCatOpen && (
         <ManageCategoriasAuditoria
-          categorias={categoriasList}
+          categorias={uniqueCategorias}
           onClose={() => setManageCatOpen(false)}
           onUpdate={recargarCategorias}
         />

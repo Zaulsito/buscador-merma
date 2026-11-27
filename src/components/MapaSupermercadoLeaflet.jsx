@@ -1,37 +1,81 @@
 import React, { useEffect, useRef, useState, useMemo, useCallback } from "react";
 import { useTheme } from "../context/ThemeContext";
 import { db } from "../firebase/config";
-import { doc, setDoc, onSnapshot, serverTimestamp } from "firebase/firestore";
+import { doc, setDoc, onSnapshot, serverTimestamp, collection, addDoc, deleteDoc, updateDoc } from "firebase/firestore";
 import toast from "react-hot-toast";
+import * as XLSX from "xlsx";
+import JSZip from "jszip";
 import defaultLayoutData from "../data/supermercado_exact_layout.json";
 
-// Colores oficiales por sección
-const SECCION_COLORES = {
-  "Abarrotes": "#3b82f6",
-  "Botillería": "#a855f7",
-  "Carnicería": "#ef4444",
-  "Fiambrería": "#eab308",
-  "Pescadería": "#0284c7",
-  "Lácteos": "#06b6d4",
-  "Aseo y Limpieza": "#8b5cf6",
-  "Panadería": "#f97316",
-  "Pastelería": "#ec4899",
-  "Verdulería": "#22c55e",
-  "Mundo Bio": "#84cc16",
-  "Mascotas": "#14b8a6",
-  "Menaje y Hogar": "#f97316",
-  "Perfumería": "#ec4899",
-  "Cajas": "#10b981",
-  "Pasillo Central": "#22c55e",
-  "Servicios": "#06b6d4",
-  "General": "#64748b"
+// Utilidades para exportación OpenXML DrawingML a Excel
+const escapeXml = (str) => {
+  if (!str) return "";
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
 };
 
-const SECCIONES_LISTA = Object.keys(SECCION_COLORES);
+const cleanHex = (colorStr, fallback = "3B82F6") => {
+  if (!colorStr) return fallback;
+  const hex = String(colorStr).replace("#", "").trim();
+  if (hex.length === 6) return hex.toUpperCase();
+  if (hex.length === 3) return (hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2]).toUpperCase();
+  return fallback;
+};
+
+// Colores oficiales por sección (ordenados alfabéticamente)
+const SECCION_COLORES = {
+  "Abarrotes": "#3b82f6",
+  "Aseo y Limpieza": "#8b5cf6",
+  "Botillería": "#a855f7",
+  "Cajas": "#10b981",
+  "Carnicería": "#ef4444",
+  "Fiambrería": "#eab308",
+  "General": "#64748b",
+  "Lácteos": "#06b6d4",
+  "Mascotas": "#14b8a6",
+  "Menaje y Hogar": "#f97316",
+  "Mundo Bio": "#84cc16",
+  "Panadería": "#f97316",
+  "Pasillo Central": "#22c55e",
+  "Pastelería": "#ec4899",
+  "Perfumería": "#ec4899",
+  "Pescadería": "#0284c7",
+  "Servicios": "#06b6d4",
+  "Textil": "#6F4E37",
+  "Verdulería": "#22c55e"
+};
+
+const SECCIONES_LISTA = Object.keys(SECCION_COLORES).sort((a, b) => a.localeCompare(b, "es", { sensitivity: "base" }));
+
+const PALETA_FALLBACK = [
+  "#3b82f6", "#a855f7", "#ef4444", "#eab308", "#0284c7", 
+  "#06b6d4", "#8b5cf6", "#f97316", "#ec4899", "#22c55e", 
+  "#84cc16", "#14b8a6", "#6F4E37", "#f43f5e", "#6366f1"
+];
 
 const getSeccionColor = (seccion) => {
   if (!seccion) return SECCION_COLORES.General;
-  return SECCION_COLORES[seccion] || SECCION_COLORES.General;
+  if (SECCION_COLORES[seccion]) return SECCION_COLORES[seccion];
+  let hash = 0;
+  for (let i = 0; i < seccion.length; i++) {
+    hash = seccion.charCodeAt(i) + ((hash << 5) - hash);
+  }
+  const idx = Math.abs(hash) % PALETA_FALLBACK.length;
+  return PALETA_FALLBACK[idx];
+};
+
+// Normalizar texto sin acentos ni mayúsculas
+const normalizeText = (text) => {
+  if (!text || typeof text !== "string") return "";
+  return text
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
 };
 
 // Normalizar código de pasillo (ej: "Pasillo 14-A" -> "14A", "16C" -> "16C", "5-D" -> "5D")
@@ -42,6 +86,15 @@ const extraerCodigoPasillo = (texto) => {
   const matchSingle = String(texto).match(/(\d+[A-Da-d])/);
   if (matchSingle) return matchSingle[1].toUpperCase();
   return null;
+};
+
+// Formatear código de pasillo con guión estándar (ej: "9D" -> "9-D", "11d" -> "11-D")
+const formatearCodigoPasillo = (cod) => {
+  if (!cod) return "";
+  const clean = String(cod).trim();
+  const match = clean.match(/^(\d+)[\s-_]*([A-Za-z])$/);
+  if (match) return `${match[1]}-${match[2].toUpperCase()}`;
+  return clean.toUpperCase();
 };
 
 // Estimación de ancho en unidades para texto SVG en fuente negrita
@@ -170,7 +223,11 @@ export default function MapaSupermercadoLeaflet({
   sectores = [],
   categorias = [],
   productoEnfocado = null,
-  onVerProducto = null
+  onVerProducto = null,
+  onDisenoGuardado = null,
+  onRecargarSectores = null,
+  onActualizarProductoUbicacion = null,
+  onCrearProductoConUbicacion = null
 }) {
   const { t } = useTheme();
   const containerRef = useRef(null);
@@ -183,6 +240,50 @@ export default function MapaSupermercadoLeaflet({
   const [elementos, setElementos] = useState([]);
   const [cargandoPlano, setCargandoPlano] = useState(true);
   const [guardandoPlano, setGuardandoPlano] = useState(false);
+
+  // Secciones / Categorías conectadas con los productos y en orden alfabético
+  const seccionesDisponibles = useMemo(() => {
+    const set = new Set();
+
+    // 1. Categorías del área de productos (vienen en el prop categorias)
+    (categorias || []).forEach(cat => {
+      const nom = typeof cat === "string" ? cat.trim() : (cat?.nombre || "").trim();
+      if (nom) set.add(nom);
+    });
+
+    // 2. Secciones base del sistema (incluye Textil, Cajas, Pasillo Central, Servicios, General, etc.)
+    SECCIONES_LISTA.forEach(sec => set.add(sec));
+
+    // 3. Secciones asignadas a algún elemento en el plano
+    (elementos || []).forEach(el => {
+      if (el?.seccion && typeof el.seccion === "string" && el.seccion.trim()) {
+        set.add(el.seccion.trim());
+      }
+    });
+
+    // 4. Orden estricto alfabético A-Z en español
+    return Array.from(set).sort((a, b) => a.localeCompare(b, "es", { sensitivity: "base" }));
+  }, [categorias, elementos]);
+
+  // Pasillos detectados en el plano (ej: 7-D, 8-D, 9-D, 11-D, etc.)
+  const pasillosDetectadosEnMapa = useMemo(() => {
+    const set = new Set();
+    (elementos || []).forEach(el => {
+      if (el.pasillo && typeof el.pasillo === "string" && el.pasillo.trim()) {
+        set.add(formatearCodigoPasillo(el.pasillo.trim()));
+      }
+      const cod = extraerCodigoPasillo(el.nombre || el.codigo || "");
+      if (cod) {
+        set.add(formatearCodigoPasillo(cod));
+      }
+    });
+    return Array.from(set).sort((a, b) => {
+      const numA = parseInt(a, 10) || 0;
+      const numB = parseInt(b, 10) || 0;
+      if (numA !== numB) return numA - numB;
+      return a.localeCompare(b, "es", { sensitivity: "base" });
+    });
+  }, [elementos]);
 
   // Configuración del Lienzo (Canvas)
   const [canvasWidth, setCanvasWidth] = useState(DEFAULT_CANVAS_WIDTH);
@@ -388,8 +489,9 @@ export default function MapaSupermercadoLeaflet({
   const [spotlightActivo, setSpotlightActivo] = useState(null);
   const [pasilloDetalle, setPasilloDetalle] = useState(null);
 
-  // Modo Pantalla Completa
+  // Modo Pantalla Completa y Panel Lateral
   const [pantallaCompleta, setPantallaCompleta] = useState(false);
+  const [panelLateralVisible, setPanelLateralVisible] = useState(true);
 
   // Guardar respaldo local consistente en localStorage
   const guardarBackupLocal = useCallback((elems, w = DEFAULT_CANVAS_WIDTH, h = DEFAULT_CANVAS_HEIGHT) => {
@@ -455,8 +557,9 @@ export default function MapaSupermercadoLeaflet({
       lastSaveToken: saveToken,
       updatedAt: serverTimestamp()
     }, { merge: true });
+    if (onDisenoGuardado) onDisenoGuardado(nextElems);
     return saveToken;
-  }, [canvasHeight, canvasWidth, guardarBackupLocal]);
+  }, [canvasHeight, canvasWidth, guardarBackupLocal, onDisenoGuardado]);
 
   // Suscripción en tiempo real a Firestore (PC <-> Celular <-> otras pestañas/apps)
   useEffect(() => {
@@ -635,6 +738,311 @@ export default function MapaSupermercadoLeaflet({
     } catch (err) {
       console.error(err);
       toast.error("No se pudo exportar el respaldo JSON");
+    }
+  };
+
+  // Exportar plano visual dibujado y catálogo a Microsoft Excel (.xlsx)
+  const exportarPlanoExcel = async () => {
+    const toastId = toast.loading("Dibujando mapa y generando archivo Excel...", {
+      icon: "📊"
+    });
+
+    try {
+      const wb = XLSX.utils.book_new();
+
+      // 1. Hoja 1: Contenedor para el MAPA DIBUJADO con formas vectoriales nativas
+      const wsDrawing = XLSX.utils.aoa_to_sheet([[" "], [" "]]);
+      XLSX.utils.book_append_sheet(wb, wsDrawing, "MAPA DIBUJADO");
+
+      // 2. Hoja 2: Pasillos y Góndolas (Tabla detallada)
+      const dataPasillos = elementos.map((el) => {
+        const codEl = (el.codigo || "").toUpperCase().trim();
+        const nomEl = (el.nombre || "").toLowerCase().trim();
+        const prodsVinculados = productos.filter((p) => {
+          const ubiRaw = (p.ubicacion || p.sector || "");
+          const codProd = extraerCodigoPasillo(ubiRaw);
+          const ubiLower = ubiRaw.toLowerCase();
+          if (codEl && codProd === codEl) return true;
+          if (nomEl && nomEl.length >= 3 && ubiLower.includes(nomEl)) return true;
+          return false;
+        });
+
+        const tipoLegible = {
+          gondola_h: "Góndola Horizontal",
+          gondola_v: "Góndola Vertical",
+          pasillo: "Pasillo",
+          seccion: "Sección",
+          zona: "Zona",
+          linea_h: "Línea Horizontal",
+          linea_v: "Línea Vertical",
+          linea_cross: "Línea Cruzada"
+        }[el.tipo] || el.tipo || "Módulo";
+
+        return {
+          "Código Pasillo": el.codigo || "S/C",
+          "Nombre / Módulo": el.nombre || "",
+          "Sección": el.seccion || "General",
+          "Tipo de Módulo": tipoLegible,
+          "Artículos / Contenido": el.desc || "",
+          "Cant. Productos": prodsVinculados.length,
+          "Productos Asignados": prodsVinculados.map((p) => p.nombre).slice(0, 10).join("; ") + (prodsVinculados.length > 10 ? ` (+${prodsVinculados.length - 10} más)` : ""),
+          "Posición X": el.x,
+          "Posición Y": el.y,
+          "Ancho (px)": el.w,
+          "Alto (px)": el.h,
+          "Rotación": `${el.rotation || 0}°`,
+          "Color": el.color || ""
+        };
+      });
+
+      const wsPasillos = XLSX.utils.json_to_sheet(dataPasillos);
+      wsPasillos["!cols"] = [
+        { wch: 16 }, // Código Pasillo
+        { wch: 28 }, // Nombre / Módulo
+        { wch: 18 }, // Sección
+        { wch: 20 }, // Tipo de Módulo
+        { wch: 32 }, // Artículos / Contenido
+        { wch: 16 }, // Cant. Productos
+        { wch: 45 }, // Productos Asignados
+        { wch: 12 }, // X
+        { wch: 12 }, // Y
+        { wch: 12 }, // Ancho
+        { wch: 12 }, // Alto
+        { wch: 10 }, // Rotación
+        { wch: 12 }  // Color
+      ];
+      XLSX.utils.book_append_sheet(wb, wsPasillos, "Pasillos y Góndolas");
+
+      // 3. Hoja 3: Productos por Ubicación
+      const dataProductos = productos.map((p) => {
+        const codUbi = extraerCodigoPasillo(p.ubicacion || p.sector);
+        return {
+          "Ubicación en Mapa": p.ubicacion || p.sector || "Sin ubicación asignada",
+          "Código Pasillo": codUbi || "",
+          "Nombre del Producto": p.nombre || "",
+          "Marca": p.marca || "",
+          "Categoría": p.categoria || "",
+          "EAN": p.ean || "",
+          "SKU": p.sku || "",
+          "Precio Normal ($)": p.precio !== null && p.precio !== undefined ? p.precio : "",
+          "Precio Oferta ($)": p.precioOferta !== null && p.precioOferta !== undefined ? p.precioOferta : "",
+          "¿En Oferta?": p.enOferta ? "SÍ" : "NO"
+        };
+      });
+
+      const wsProductos = XLSX.utils.json_to_sheet(dataProductos);
+      wsProductos["!cols"] = [
+        { wch: 26 }, // Ubicación en Mapa
+        { wch: 16 }, // Código Pasillo
+        { wch: 36 }, // Nombre del Producto
+        { wch: 20 }, // Marca
+        { wch: 18 }, // Categoría
+        { wch: 16 }, // EAN
+        { wch: 14 }, // SKU
+        { wch: 18 }, // Precio Normal
+        { wch: 18 }, // Precio Oferta
+        { wch: 12 }  // ¿En Oferta?
+      ];
+      XLSX.utils.book_append_sheet(wb, wsProductos, "Productos por Ubicación");
+
+      // 4. Hoja 4: Resumen por Sección
+      const seccionStats = {};
+      seccionesDisponibles.forEach((sec) => {
+        seccionStats[sec] = {
+          seccion: sec,
+          color: getSeccionColor(sec),
+          modulos: 0,
+          codigos: new Set(),
+          productosCount: 0
+        };
+      });
+
+      elementos.forEach((el) => {
+        const sec = el.seccion || "General";
+        if (!seccionStats[sec]) {
+          seccionStats[sec] = {
+            seccion: sec,
+            color: getSeccionColor(sec),
+            modulos: 0,
+            codigos: new Set(),
+            productosCount: 0
+          };
+        }
+        seccionStats[sec].modulos += 1;
+        if (el.codigo) seccionStats[sec].codigos.add(el.codigo);
+      });
+
+      productos.forEach((p) => {
+        const cod = extraerCodigoPasillo(p.ubicacion || p.sector);
+        const elemMatch = elementos.find((el) => el.codigo && el.codigo === cod);
+        const sec = elemMatch?.seccion || p.categoria || "General";
+        if (seccionStats[sec]) {
+          seccionStats[sec].productosCount += 1;
+        }
+      });
+
+      const dataResumen = Object.values(seccionStats)
+        .filter((s) => s.modulos > 0 || s.productosCount > 0)
+        .map((s) => ({
+          "Sección": s.seccion,
+          "Color Oficial": s.color,
+          "Total Módulos / Góndolas": s.modulos,
+          "Códigos de Pasillo": Array.from(s.codigos).join(", ") || "S/C",
+          "Total Productos Asignados": s.productosCount
+        }));
+
+      const wsResumen = XLSX.utils.json_to_sheet(dataResumen);
+      wsResumen["!cols"] = [
+        { wch: 22 },
+        { wch: 15 },
+        { wch: 25 },
+        { wch: 30 },
+        { wch: 26 }
+      ];
+      XLSX.utils.book_append_sheet(wb, wsResumen, "Resumen por Sección");
+
+      // Generar el archivo binario base con XLSX
+      const xlsxArray = XLSX.write(wb, { type: "array", bookType: "xlsx" });
+
+      // Cargar en JSZip para inyectar DrawingML con las formas dibujadas
+      const zip = await JSZip.loadAsync(xlsxArray);
+
+      // Registrar Drawing en [Content_Types].xml
+      let ct = await zip.file("[Content_Types].xml").async("text");
+      if (!ct.includes("drawing+xml")) {
+        ct = ct.replace("</Types>", '<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>');
+        zip.file("[Content_Types].xml", ct);
+      }
+
+      // Construir las formas nativas de Excel para el mapa
+      const COL_EMU = 609600;
+      const ROW_EMU = 190500;
+      let shapesXml = "";
+
+      elementos.forEach((el, index) => {
+        const shapeId = index + 2;
+        const emuX = Math.round((el.x || 0) * 9525);
+        const emuY = Math.round((el.y || 0) * 9525);
+        const emuW = Math.max(9525, Math.round((el.w || 20) * 9525));
+        const emuH = Math.max(9525, Math.round((el.h || 20) * 9525));
+
+        const colFrom = Math.floor(emuX / COL_EMU);
+        const colOffFrom = emuX % COL_EMU;
+        const rowFrom = Math.floor(emuY / ROW_EMU);
+        const rowOffFrom = emuY % ROW_EMU;
+
+        const colTo = Math.floor((emuX + emuW) / COL_EMU);
+        const colOffTo = (emuX + emuW) % COL_EMU;
+        const rowTo = Math.floor((emuY + emuH) / ROW_EMU);
+        const rowOffTo = (emuY + emuH) % ROW_EMU;
+
+        const isRound = el.tipo === "gondola_h" || el.tipo === "gondola_v";
+        const isOval = el.isOval || el.tipo === "ovalo";
+        const isLine = el.tipo && el.tipo.startsWith("linea_");
+
+        const geom = isOval ? "ellipse" : (isRound ? "roundRect" : (isLine ? "line" : "rect"));
+        const rot = el.rotation ? Math.round(el.rotation * 60000) : 0;
+        const rotAttr = rot ? ` rot="${rot}"` : "";
+
+        const fillColor = cleanHex(el.color, "3B82F6");
+        const borderColor = cleanHex(el.borde, "1E293B");
+        const textColor = cleanHex(el.textColor, "FFFFFF");
+
+        const textPrimary = el.nombre || el.codigo || "";
+        const textCode = el.codigo && el.nombre ? el.codigo : "";
+
+        let textParas = "";
+        if (textCode) {
+          textParas += `
+            <a:p>
+              <a:pPr algn="ctr"/>
+              <a:r>
+                <a:rPr lang="es-CL" sz="850" b="1">
+                  <a:solidFill><a:srgbClr val="${textColor}"/></a:solidFill>
+                </a:rPr>
+                <a:t>${escapeXml(textCode)}</a:t>
+              </a:r>
+            </a:p>`;
+        }
+        if (textPrimary) {
+          textParas += `
+            <a:p>
+              <a:pPr algn="ctr"/>
+              <a:r>
+                <a:rPr lang="es-CL" sz="950" b="1">
+                  <a:solidFill><a:srgbClr val="${textColor}"/></a:solidFill>
+                </a:rPr>
+                <a:t>${escapeXml(textPrimary)}</a:t>
+              </a:r>
+            </a:p>`;
+        }
+
+        shapesXml += `
+  <xdr:twoCellAnchor>
+    <xdr:from><xdr:col>${colFrom}</xdr:col><xdr:colOff>${colOffFrom}</xdr:colOff><xdr:row>${rowFrom}</xdr:row><xdr:rowOff>${rowOffFrom}</xdr:rowOff></xdr:from>
+    <xdr:to><xdr:col>${colTo}</xdr:col><xdr:colOff>${colOffTo}</xdr:colOff><xdr:row>${rowTo}</xdr:row><xdr:rowOff>${rowOffTo}</xdr:rowOff></xdr:to>
+    <xdr:sp macro="" textlink="">
+      <xdr:nvSpPr>
+        <xdr:cNvPr id="${shapeId}" name="${escapeXml(el.nombre || 'Elemento')} ${shapeId}"/>
+        <xdr:cNvSpPr/>
+      </xdr:nvSpPr>
+      <xdr:spPr>
+        <a:xfrm${rotAttr}>
+          <a:off x="${emuX}" y="${emuY}"/>
+          <a:ext cx="${emuW}" cy="${emuH}"/>
+        </a:xfrm>
+        <a:prstGeom prst="${geom}">
+          <a:avLst/>
+        </a:prstGeom>
+        ${isLine ? '<a:noFill/>' : `<a:solidFill><a:srgbClr val="${fillColor}"/></a:solidFill>`}
+        <a:ln w="${isLine ? '25400' : '15000'}">
+          <a:solidFill><a:srgbClr val="${borderColor}"/></a:solidFill>
+        </a:ln>
+      </xdr:spPr>
+      <xdr:txBody>
+        <a:bodyPr vertOverflow="clip" horzOverflow="clip" rtlCol="0" anchor="ctr"/>
+        <a:lstStyle/>
+        ${textParas || '<a:p><a:pPr algn="ctr"/></a:p>'}
+      </xdr:txBody>
+    </xdr:sp>
+    <xdr:clientData/>
+  </xdr:twoCellAnchor>`;
+      });
+
+      zip.file("xl/drawings/drawing1.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+${shapesXml}
+</xdr:wsDr>`);
+
+      // Relación de dibujo para la primera hoja (MAPA DIBUJADO)
+      const sheetRels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdDrawing1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>';
+      zip.file("xl/worksheets/_rels/sheet1.xml.rels", sheetRels);
+
+      // Vincular <drawing> en xl/worksheets/sheet1.xml y ajustar zoom para ver el plano completo
+      let sheet1 = await zip.file("xl/worksheets/sheet1.xml").async("text");
+      if (!sheet1.includes("<sheetView")) {
+        sheet1 = sheet1.replace("<sheetViews>", '<sheetViews><sheetView tabSelected="1" workbookViewId="0" zoomScale="45" zoomScaleNormal="45"/>');
+      }
+      if (!sheet1.includes("<drawing")) {
+        sheet1 = sheet1.replace("</worksheet>", '<drawing xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rIdDrawing1"/></worksheet>');
+        zip.file("xl/worksheets/sheet1.xml", sheet1);
+      }
+
+      // Descargar el archivo Excel enriquecido
+      const finalBlob = await zip.generateAsync({ type: "blob" });
+      const url = URL.createObjectURL(finalBlob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `mapa_supermercado_dibujado_${new Date().toISOString().slice(0, 10)}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+
+      toast.success("¡Mapa dibujado en Excel exportado con éxito!", { id: toastId });
+    } catch (err) {
+      console.error("Error al exportar mapa a Excel:", err);
+      toast.error(`Error al generar Excel: ${err.message}`, { id: toastId });
     }
   };
 
@@ -1365,8 +1773,8 @@ export default function MapaSupermercadoLeaflet({
         if (el.bloqueado && ["x", "y", "w", "h"].includes(field)) return el;
         const updated = { ...el, [field]: value };
         // Si cambia la sección, sugerir su color oficial si no se ha cambiado a mano
-        if (field === "seccion" && SECCION_COLORES[value]) {
-          updated.color = SECCION_COLORES[value];
+        if (field === "seccion") {
+          updated.color = getSeccionColor(value);
         }
         // Si cambia el nombre, extraer código si aplica
         if (field === "nombre") {
@@ -1380,9 +1788,487 @@ export default function MapaSupermercadoLeaflet({
     });
   };
 
+  // Actualizar Pasillo y Lado (Izquierdo / Derecho / Único) de la góndola seleccionada
+  const updatePasilloYLado = (nuevoPasillo, nuevoLado) => {
+    if (!seleccionId) return;
+    setElementos(prev => {
+      const next = prev.map(el => {
+        if (el.id !== seleccionId) return el;
+        const pLimpio = (nuevoPasillo !== undefined ? nuevoPasillo : (el.pasillo || "")).trim();
+        const lLimpio = (nuevoLado !== undefined ? nuevoLado : (el.lado || "")).trim();
+        
+        const codPasillo = pLimpio ? formatearCodigoPasillo(pLimpio) : "";
+        let codigoGen = codPasillo;
+        if (lLimpio && lLimpio !== "Único") {
+          codigoGen = `${codPasillo} ${lLimpio}`.trim();
+        }
+
+        return {
+          ...el,
+          pasillo: codPasillo,
+          lado: lLimpio,
+          codigo: codigoGen ? `Pasillo ${codigoGen}` : (el.codigo || "")
+        };
+      });
+      pushHistory(next);
+      return next;
+    });
+  };
+
+  // Actualizar Pasillo y Lado en lote para selección múltiple
+  const updatePasilloYLadoEnLote = (nuevoPasillo, nuevoLado) => {
+    if (!seleccionIds || seleccionIds.length === 0) return;
+    setElementos(prev => {
+      const next = prev.map(el => {
+        if (!seleccionIds.includes(el.id)) return el;
+        const pLimpio = (nuevoPasillo !== undefined ? nuevoPasillo : (el.pasillo || "")).trim();
+        const lLimpio = (nuevoLado !== undefined ? nuevoLado : (el.lado || "")).trim();
+        
+        const codPasillo = pLimpio ? formatearCodigoPasillo(pLimpio) : "";
+        let codigoGen = codPasillo;
+        if (lLimpio && lLimpio !== "Único") {
+          codigoGen = `${codPasillo} ${lLimpio}`.trim();
+        }
+
+        return {
+          ...el,
+          pasillo: codPasillo,
+          lado: lLimpio,
+          codigo: codigoGen ? `Pasillo ${codigoGen}` : (el.codigo || "")
+        };
+      });
+      pushHistory(next);
+      return next;
+    });
+    toast.success(`Ubicación actualizada en ${seleccionIds.length} módulos`);
+  };
+
   const elementoSeleccionado = useMemo(() => {
     return seleccionIds.length === 1 ? elementos.find(e => e.id === seleccionIds[0]) : null;
   }, [elementos, seleccionIds]);
+
+  // Sección activa del elemento seleccionado
+  const seccionActivaElemento = elementoSeleccionado?.seccion || "";
+
+  // Pestaña activa del inspector de módulo: "propiedades" | "categorizar" | "productos"
+  const [tabInspector, setTabInspector] = useState("propiedades");
+  const [desplegableTabsAbierto, setDesplegableTabsAbierto] = useState(false);
+
+  // Secciones colapsables en "Propiedades" (ocultas por defecto a solicitud del usuario)
+  const [mostrarColores, setMostrarColores] = useState(false);
+  const [mostrarDimensiones, setMostrarDimensiones] = useState(false);
+  const [mostrarComandos, setMostrarComandos] = useState(false);
+
+  // Estados para la pestaña "Productos"
+  const [busquedaProductoGondola, setBusquedaProductoGondola] = useState("");
+  const [soloSeccionActual, setSoloSeccionActual] = useState(true);
+
+  // Estado local para inputs de nueva góndola o pasillo en el inspector
+  const [inputNuevaGondola, setInputNuevaGondola] = useState("");
+  const [inputNuevoPasillo, setInputNuevoPasillo] = useState("");
+  const [tipoUbicacionTab, setTipoUbicacionTab] = useState(null); // 'pasillo' | 'gondola' | null (auto)
+
+  // Filtro de sección para el explorador cuando no hay góndola seleccionada
+  const [seccionFiltroCategorizar, setSeccionFiltroCategorizar] = useState("Abarrotes");
+
+  // Ubicación canónica calculada del elemento seleccionado (ej: "Pasillo 13-A Derecho" o "Góndola Carnicería 1")
+  const ubicacionElementoSeleccionado = useMemo(() => {
+    if (!elementoSeleccionado || elementoSeleccionado.tipo === "linea") return "";
+    if (elementoSeleccionado.gondola) return elementoSeleccionado.gondola.trim();
+    if (elementoSeleccionado.codigo && elementoSeleccionado.tipoUbicacion === "gondola") return elementoSeleccionado.codigo.trim();
+    if (elementoSeleccionado.pasillo) {
+      const ladoStr = elementoSeleccionado.lado && elementoSeleccionado.lado !== "Único" ? ` ${elementoSeleccionado.lado}` : "";
+      return `Pasillo ${elementoSeleccionado.pasillo}${ladoStr}`.trim();
+    }
+    return "";
+  }, [elementoSeleccionado]);
+
+  // Productos actualmente vinculados a esta góndola/ubicación
+  const productosEnGondolaActual = useMemo(() => {
+    if (!ubicacionElementoSeleccionado || !Array.isArray(productos)) return [];
+    const targetNorm = normalizeText(ubicacionElementoSeleccionado);
+    const targetSinPasillo = targetNorm.replace(/^pasillo\s+/, "");
+    return productos.filter(p => {
+      const pUbiNorm = normalizeText(p.ubicacion || "");
+      if (!pUbiNorm) return false;
+      return pUbiNorm === targetNorm || pUbiNorm === targetSinPasillo || pUbiNorm === `pasillo ${targetSinPasillo}`;
+    });
+  }, [ubicacionElementoSeleccionado, productos]);
+
+  // Productos disponibles/candidatos para asignar (filtrados por sección y búsqueda)
+  const productosCandidatosGondola = useMemo(() => {
+    if (!Array.isArray(productos)) return [];
+    const secNorm = normalizeText(seccionActivaElemento);
+    const busqNorm = normalizeText(busquedaProductoGondola.trim());
+
+    return productos.filter(p => {
+      if (soloSeccionActual && secNorm) {
+        const catNorm = normalizeText(p.categoria || p.seccion || "");
+        if (catNorm !== secNorm) return false;
+      }
+      if (busqNorm) {
+        const nom = normalizeText(p.nombre || "");
+        const ean = normalizeText(p.ean || "");
+        const sku = normalizeText(p.sku || "");
+        const mrc = normalizeText(p.marca || "");
+        return nom.includes(busqNorm) || ean.includes(busqNorm) || sku.includes(busqNorm) || mrc.includes(busqNorm);
+      }
+      return true;
+    }).slice(0, 40);
+  }, [productos, seccionActivaElemento, soloSeccionActual, busquedaProductoGondola]);
+
+  // Asignar producto a esta góndola
+  const handleAsignarProductoAGondola = async (producto) => {
+    if (!ubicacionElementoSeleccionado) {
+      toast.error("Esta góndola no tiene pasillo o nombre asignado aún. Ve a 'Categorizar' primero.");
+      setTabInspector("categorizar");
+      return;
+    }
+    const nuevaUbi = ubicacionElementoSeleccionado;
+    const secCat = seccionActivaElemento || producto.categoria || "";
+
+    if (onActualizarProductoUbicacion) {
+      onActualizarProductoUbicacion(producto.id, nuevaUbi, secCat);
+    } else {
+      try {
+        await updateDoc(doc(db, "auditoria_productos", producto.id), {
+          ubicacion: nuevaUbi,
+          categoria: secCat,
+          updatedAt: serverTimestamp()
+        });
+        toast.success(`✓ "${producto.nombre}" asignado a ${nuevaUbi}`);
+      } catch (err) {
+        console.error(err);
+        toast.error("Error al asignar producto");
+      }
+    }
+  };
+
+  // Desvincular producto de esta góndola
+  const handleDesvincularProductoDeGondola = async (producto) => {
+    if (onActualizarProductoUbicacion) {
+      onActualizarProductoUbicacion(producto.id, "", producto.categoria);
+    } else {
+      try {
+        await updateDoc(doc(db, "auditoria_productos", producto.id), {
+          ubicacion: "",
+          updatedAt: serverTimestamp()
+        });
+        toast.success(`"${producto.nombre}" desvinculado`);
+      } catch (err) {
+        console.error(err);
+        toast.error("Error al desvincular producto");
+      }
+    }
+  };
+
+  // Determinar si la selección actual es de tipo Góndola o Pasillo
+  const tipoUbicacionActual = useMemo(() => {
+    if (tipoUbicacionTab) return tipoUbicacionTab;
+    if (elementoSeleccionado?.tipoUbicacion) return elementoSeleccionado.tipoUbicacion;
+    if (elementoSeleccionado?.gondola) return "gondola";
+    if (elementoSeleccionado?.pasillo) return "pasillo";
+    const secNorm = normalizeText(seccionActivaElemento);
+    const seccionesSinPasillo = ["carniceria", "pescaderia", "panaderia", "pasteleria", "fiambreria", "verduleria", "cajas", "servicios"];
+    if (seccionesSinPasillo.includes(secNorm)) return "gondola";
+    return "pasillo";
+  }, [tipoUbicacionTab, elementoSeleccionado, seccionActivaElemento]);
+
+  // Góndolas creadas para la sección del elemento seleccionado
+  const gondolasDeSeccion = useMemo(() => {
+    if (!seccionActivaElemento) return [];
+    const secNorm = normalizeText(seccionActivaElemento);
+    const mapa = new Map();
+
+    // 1. Desde sectores de Firestore (prop sectores)
+    (sectores || []).forEach(s => {
+      if (normalizeText(s.seccion) === secNorm) {
+        const nom = (s.nombre || "").trim();
+        const tipoNorm = normalizeText(s.tipo || "");
+        const isGondola = tipoNorm === "gondola" || normalizeText(nom).includes("gondola");
+        if (isGondola && nom && !mapa.has(normalizeText(nom))) {
+          mapa.set(normalizeText(nom), {
+            id: s.id,
+            nombre: nom,
+            seccion: s.seccion,
+            tipo: "Góndola",
+            origen: "firestore",
+            firestoreId: s.id
+          });
+        }
+      }
+    });
+
+    // 2. Desde elementos en el mapa
+    (elementos || []).forEach(el => {
+      if (normalizeText(el.seccion) === secNorm) {
+        const nom = (el.gondola || (el.tipoUbicacion === "gondola" ? el.codigo : "") || "").trim();
+        if (nom && !mapa.has(normalizeText(nom))) {
+          mapa.set(normalizeText(nom), {
+            id: `map_${el.id}`,
+            nombre: nom,
+            seccion: el.seccion,
+            tipo: "Góndola",
+            origen: "mapa"
+          });
+        }
+      }
+    });
+
+    return Array.from(mapa.values()).sort((a, b) => a.nombre.localeCompare(b.nombre, "es", { numeric: true }));
+  }, [seccionActivaElemento, sectores, elementos]);
+
+  // Pasillos creados para la sección del elemento seleccionado
+  const pasillosDeSeccion = useMemo(() => {
+    if (!seccionActivaElemento) return [];
+    const secNorm = normalizeText(seccionActivaElemento);
+    const mapa = new Map();
+
+    // 1. Desde sectores de Firestore
+    (sectores || []).forEach(s => {
+      if (normalizeText(s.seccion) === secNorm) {
+        const nom = (s.nombre || "").trim();
+        const tipoNorm = normalizeText(s.tipo || "");
+        const isPasillo = tipoNorm === "pasillo" || !normalizeText(nom).includes("gondola");
+        if (isPasillo && nom && !mapa.has(normalizeText(nom))) {
+          mapa.set(normalizeText(nom), {
+            id: s.id,
+            nombre: nom,
+            seccion: s.seccion,
+            tipo: "Pasillo",
+            origen: "firestore",
+            firestoreId: s.id
+          });
+        }
+      }
+    });
+
+    // 2. Desde elementos en el mapa
+    (elementos || []).forEach(el => {
+      if (normalizeText(el.seccion) === secNorm) {
+        const p = (el.pasillo || "").trim();
+        if (p && !mapa.has(normalizeText(p))) {
+          mapa.set(normalizeText(p), {
+            id: `map_${el.id}`,
+            nombre: p,
+            seccion: el.seccion,
+            tipo: "Pasillo",
+            origen: "mapa"
+          });
+        }
+      }
+    });
+
+    return Array.from(mapa.values()).sort((a, b) => a.nombre.localeCompare(b.nombre, "es", { numeric: true }));
+  }, [seccionActivaElemento, sectores, elementos]);
+
+  // Góndolas para la sección filtrada en el explorador (cuando no hay selección en el plano)
+  const gondolasDeSeccionFiltro = useMemo(() => {
+    if (!seccionFiltroCategorizar) return [];
+    const secNorm = normalizeText(seccionFiltroCategorizar);
+    const mapa = new Map();
+
+    (sectores || []).forEach(s => {
+      if (normalizeText(s.seccion) === secNorm) {
+        const nom = (s.nombre || "").trim();
+        const tipoNorm = normalizeText(s.tipo || "");
+        const isGondola = tipoNorm === "gondola" || normalizeText(nom).includes("gondola");
+        if (isGondola && nom && !mapa.has(normalizeText(nom))) {
+          mapa.set(normalizeText(nom), {
+            id: s.id,
+            nombre: nom,
+            seccion: s.seccion,
+            tipo: "Góndola",
+            origen: "firestore",
+            firestoreId: s.id
+          });
+        }
+      }
+    });
+
+    (elementos || []).forEach(el => {
+      if (normalizeText(el.seccion) === secNorm) {
+        const nom = (el.gondola || (el.tipoUbicacion === "gondola" ? el.codigo : "") || "").trim();
+        if (nom && !mapa.has(normalizeText(nom))) {
+          mapa.set(normalizeText(nom), {
+            id: `map_${el.id}`,
+            nombre: nom,
+            seccion: el.seccion,
+            tipo: "Góndola",
+            origen: "mapa"
+          });
+        }
+      }
+    });
+
+    return Array.from(mapa.values()).sort((a, b) => a.nombre.localeCompare(b.nombre, "es", { numeric: true }));
+  }, [seccionFiltroCategorizar, sectores, elementos]);
+
+  // Pasillos para la sección filtrada en el explorador (cuando no hay selección en el plano)
+  const pasillosDeSeccionFiltro = useMemo(() => {
+    if (!seccionFiltroCategorizar) return [];
+    const secNorm = normalizeText(seccionFiltroCategorizar);
+    const mapa = new Map();
+
+    (sectores || []).forEach(s => {
+      if (normalizeText(s.seccion) === secNorm) {
+        const nom = (s.nombre || "").trim();
+        const tipoNorm = normalizeText(s.tipo || "");
+        const isPasillo = tipoNorm === "pasillo" || !normalizeText(nom).includes("gondola");
+        if (isPasillo && nom && !mapa.has(normalizeText(nom))) {
+          mapa.set(normalizeText(nom), {
+            id: s.id,
+            nombre: nom,
+            seccion: s.seccion,
+            tipo: "Pasillo",
+            origen: "firestore",
+            firestoreId: s.id
+          });
+        }
+      }
+    });
+
+    (elementos || []).forEach(el => {
+      if (normalizeText(el.seccion) === secNorm) {
+        const p = (el.pasillo || "").trim();
+        if (p && !mapa.has(normalizeText(p))) {
+          mapa.set(normalizeText(p), {
+            id: `map_${el.id}`,
+            nombre: p,
+            seccion: el.seccion,
+            tipo: "Pasillo",
+            origen: "mapa"
+          });
+        }
+      }
+    });
+
+    return Array.from(mapa.values()).sort((a, b) => a.nombre.localeCompare(b.nombre, "es", { numeric: true }));
+  }, [seccionFiltroCategorizar, sectores, elementos]);
+
+  // Siguiente número de góndola para esta sección (ej: "Góndola Carnicería 1", "2"...)
+  const siguienteNumeroGondola = useMemo(() => {
+    if (!gondolasDeSeccion || gondolasDeSeccion.length === 0) return 1;
+    let maxNum = 0;
+    gondolasDeSeccion.forEach(g => {
+      const match = g.nombre.match(/(\d+)/);
+      if (match) {
+        const n = parseInt(match[1], 10);
+        if (n > maxNum) maxNum = n;
+      }
+    });
+    return maxNum + 1;
+  }, [gondolasDeSeccion]);
+
+  // Actualizar Góndola asignada
+  const updateGondolaAsignada = useCallback((nombreGondola) => {
+    if (!seleccionId) return;
+    const gLimpio = (nombreGondola || "").trim();
+    setElementos(prev => {
+      const next = prev.map(el => {
+        if (el.id !== seleccionId) return el;
+        return {
+          ...el,
+          tipoUbicacion: "gondola",
+          gondola: gLimpio,
+          codigo: gLimpio,
+          pasillo: "",
+          lado: ""
+        };
+      });
+      pushHistory(next);
+      return next;
+    });
+  }, [seleccionId, pushHistory]);
+
+  // Crear góndola en Firestore y asignarla al elemento
+  const crearYAplicarGondola = useCallback(async (nombreGondola) => {
+    const gLimpio = (nombreGondola || "").trim();
+    if (!gLimpio) return;
+    const sec = elementoSeleccionado?.seccion || "General";
+    try {
+      await addDoc(collection(db, "auditoria_sectores"), {
+        nombre: gLimpio,
+        seccion: sec,
+        tipo: "Góndola",
+        items: [],
+        productos: [],
+        createdAt: serverTimestamp()
+      });
+      updateGondolaAsignada(gLimpio);
+      setInputNuevaGondola("");
+      toast.success(`Góndola "${gLimpio}" creada y asignada`);
+      if (onRecargarSectores) onRecargarSectores();
+    } catch (e) {
+      console.error(e);
+      toast.error("Error al crear góndola");
+    }
+  }, [elementoSeleccionado, updateGondolaAsignada, onRecargarSectores]);
+
+  // Crear pasillo en Firestore y asignarlo al elemento
+  const crearYAplicarPasillo = useCallback(async (codPasillo) => {
+    const pLimpio = (codPasillo || "").trim();
+    if (!pLimpio) return;
+    const sec = elementoSeleccionado?.seccion || "General";
+    const formateado = formatearCodigoPasillo(pLimpio);
+    try {
+      await addDoc(collection(db, "auditoria_sectores"), {
+        nombre: `Pasillo ${formateado}`,
+        seccion: sec,
+        tipo: "Pasillo",
+        items: [],
+        productos: [],
+        createdAt: serverTimestamp()
+      });
+      updatePasilloYLado(formateado, elementoSeleccionado?.lado || "Único");
+      setInputNuevoPasillo("");
+      toast.success(`Pasillo "${formateado}" creado y asignado`);
+      if (onRecargarSectores) onRecargarSectores();
+    } catch (e) {
+      console.error(e);
+      toast.error("Error al crear pasillo");
+    }
+  }, [elementoSeleccionado, updatePasilloYLado, onRecargarSectores]);
+
+  // Eliminar góndola o pasillo de la sección (Firestore + desvincular del mapa)
+  const eliminarGondolaOPasillo = useCallback(async (item) => {
+    if (!item) return;
+    if (!window.confirm(`¿Seguro que deseas eliminar la ubicación "${item.nombre}"?`)) return;
+    try {
+      if (item.firestoreId) {
+        await deleteDoc(doc(db, "auditoria_sectores", item.firestoreId));
+      } else {
+        const secNorm = normalizeText(seccionActivaElemento);
+        const match = (sectores || []).find(s => 
+          normalizeText(s.nombre) === normalizeText(item.nombre) && 
+          normalizeText(s.seccion) === secNorm
+        );
+        if (match) {
+          await deleteDoc(doc(db, "auditoria_sectores", match.id));
+        }
+      }
+
+      setElementos(prev => {
+        const next = prev.map(el => {
+          if (normalizeText(el.gondola || "") === normalizeText(item.nombre)) {
+            return { ...el, gondola: "", codigo: "" };
+          }
+          if (normalizeText(el.pasillo || "") === normalizeText(item.nombre) || normalizeText(el.codigo || "") === normalizeText(item.nombre)) {
+            return { ...el, pasillo: "", codigo: "" };
+          }
+          return el;
+        });
+        pushHistory(next);
+        return next;
+      });
+
+      toast.success(`Ubicación "${item.nombre}" eliminada`);
+      if (onRecargarSectores) onRecargarSectores();
+    } catch (e) {
+      console.error(e);
+      toast.error("Error al eliminar la ubicación");
+    }
+  }, [seccionActivaElemento, sectores, pushHistory, onRecargarSectores]);
 
   const elementosSeleccionados = useMemo(() => {
     return elementos.filter(e => seleccionIds.includes(e.id));
@@ -1741,36 +2627,111 @@ export default function MapaSupermercadoLeaflet({
     );
   };
 
+  const [productoFocoInfo, setProductoFocoInfo] = useState(null);
+
+  // Buscador inteligente de góndola exacta por Pasillo y Lado o por Góndola (ej: "Pasillo 9-D Derecho", "Góndola Carnicería 1", etc.)
+  const buscarGondolaPorUbicacion = useCallback((ubiString, seccionProd = "") => {
+    if (!ubiString) return null;
+    const ubiNorm = normalizeText(ubiString);
+
+    // 0. Coincidencia exacta por góndola asignada o código directo (ej: "Góndola Carnicería 1")
+    let match = elementos.find(e => {
+      if (e.tipo === "linea") return false;
+      const gNorm = normalizeText(e.gondola || "");
+      const cNorm = normalizeText(e.codigo || "");
+      const uNorm = normalizeText(e.ubicacion || "");
+      return (gNorm && gNorm === ubiNorm) || (cNorm && cNorm === ubiNorm) || (uNorm && uNorm === ubiNorm);
+    });
+    if (match) return match;
+
+    // 1. Coincidencia exacta con pasillo + lado (ej: "pasillo 9-d derecho" o "9-d derecho")
+    match = elementos.find(e => {
+      if (e.tipo === "linea") return false;
+      const cod1 = normalizeText(`${e.pasillo || ""} ${e.lado || ""}`);
+      const cod2 = normalizeText(`pasillo ${e.pasillo || ""} ${e.lado || ""}`);
+      const cod3 = normalizeText(e.codigo || "");
+      return (cod1 && cod1 === ubiNorm) || (cod2 && cod2 === ubiNorm) || (cod3 && cod3 === ubiNorm);
+    });
+    if (match) return match;
+
+    // 2. Si el producto especifica lado ("derecho" o "izquierdo") y pasillo ("9-d"):
+    const esDerecho = ubiNorm.includes("derech");
+    const esIzquierdo = ubiNorm.includes("izquierd");
+    const codPasillo = extraerCodigoPasillo(ubiString);
+
+    if (codPasillo && (esDerecho || esIzquierdo)) {
+      match = elementos.find(e => {
+        if (e.tipo === "linea") return false;
+        const eCod = extraerCodigoPasillo(e.pasillo || e.codigo || e.nombre || "");
+        if (eCod !== codPasillo) return false;
+        const eLado = normalizeText(e.lado || "");
+        if (esDerecho && eLado.includes("derech")) return true;
+        if (esIzquierdo && eLado.includes("izquierd")) return true;
+        return false;
+      });
+      if (match) return match;
+    }
+
+    // 3. Coincidencia por código de pasillo (ej: "9-D" o "9D")
+    if (codPasillo) {
+      match = elementos.find(e => {
+        if (e.tipo === "linea") return false;
+        const eCod = extraerCodigoPasillo(e.pasillo || e.codigo || e.nombre || "");
+        return eCod === codPasillo;
+      });
+      if (match) return match;
+    }
+
+    // 4. Coincidencia en nombre del módulo (ej: "VINOS 9-D")
+    match = elementos.find(e => {
+      if (e.tipo === "linea") return false;
+      const n = normalizeText(e.nombre || "");
+      return n && (n.includes(ubiNorm) || ubiNorm.includes(n));
+    });
+    if (match) return match;
+
+    // 5. Coincidencia por sección
+    if (seccionProd) {
+      const secNorm = normalizeText(seccionProd);
+      match = elementos.find(e => e.tipo !== "linea" && normalizeText(e.seccion || "") === secNorm);
+      if (match) return match;
+    }
+
+    return null;
+  }, [elementos]);
+
   // Si viene un producto enfocado desde afuera (ej: clic en "Ver en mapa")
   useEffect(() => {
     if (!productoEnfocado) return;
-    const cod = extraerCodigoPasillo(productoEnfocado.ubicacion || productoEnfocado.sector);
-    
-    let target = null;
-    if (cod) {
-      target = elementos.find(e => e.tipo !== "linea" && ((e.codigo && e.codigo === cod) || e.nombre?.toUpperCase().includes(cod)));
-    }
-    if (!target && productoEnfocado.seccion) {
-      target = elementos.find(e => e.tipo !== "linea" && e.seccion?.toLowerCase() === productoEnfocado.seccion?.toLowerCase());
-    }
+    const target = buscarGondolaPorUbicacion(
+      productoEnfocado.ubicacion || productoEnfocado.sector,
+      productoEnfocado.seccion || productoEnfocado.categoria
+    );
 
     if (target) {
       setModo("interactivo");
-      iluminarSector(target, productoEnfocado.nombre);
+      iluminarSector(target, productoEnfocado.nombre, productoEnfocado);
+      toast.success(
+        `Ubicado en ${target.codigo || (target.pasillo ? `Pasillo ${target.pasillo} ${target.lado || ""}` : target.nombre)}`,
+        { icon: "📍", duration: 3500 }
+      );
     }
-  }, [productoEnfocado, elementos]);
+  }, [productoEnfocado, buscarGondolaPorUbicacion]);
 
   // Iluminar un sector en Modo Interactivo
-  const iluminarSector = (target, nombreItem = "") => {
+  const iluminarSector = (target, nombreItem = "", prodObj = null) => {
     setSpotlightActivo(target);
     setPasilloDetalle(target);
+    setProductoFocoInfo(prodObj);
 
     // Centrar vista en el elemento iluminado
     const targetCenterX = target.x + target.w / 2;
     const targetCenterY = target.y + target.h / 2;
+    const contW = containerRef.current?.clientWidth || 900;
+    const contH = containerRef.current?.clientHeight || 650;
     setPan({
-      x: 450 - targetCenterX * zoom,
-      y: 300 - targetCenterY * zoom
+      x: contW / 2 - targetCenterX * zoom,
+      y: contH / 2 - targetCenterY * zoom
     });
   };
 
@@ -2007,6 +2968,32 @@ export default function MapaSupermercadoLeaflet({
               <span className="hidden sm:inline">{pantallaCompleta ? "Salir" : "Pantalla Completa"}</span>
             </button>
 
+            {/* Botón Alternar Panel Lateral / Solo Mapa */}
+            <button
+              onClick={() => setPanelLateralVisible(!panelLateralVisible)}
+              className={`px-2.5 sm:px-3 py-1.5 rounded-xl sm:rounded-2xl text-xs font-bold border transition-all flex items-center gap-1 sm:gap-1.5 shadow-md ${
+                !panelLateralVisible
+                  ? "bg-indigo-600 text-white border-indigo-400 ring-2 ring-indigo-500/40"
+                  : `${t.bgInput} ${t.textSecondary} ${t.border} hover:text-white hover:border-purple-500/40`
+              }`}
+              title={panelLateralVisible ? "Ocultar panel lateral (Ver mapa completo sin nada a los lados)" : "Mostrar panel lateral"}
+            >
+              <span className="material-symbols-outlined text-[16px] sm:text-[18px]">
+                {panelLateralVisible ? "dock_to_right" : "view_sidebar"}
+              </span>
+              <span className="hidden sm:inline">{panelLateralVisible ? "Ocultar Lateral" : "Solo Mapa"}</span>
+            </button>
+
+            {/* Botón Exportar a Excel */}
+            <button
+              onClick={exportarPlanoExcel}
+              className="px-2.5 sm:px-3 py-1.5 rounded-xl sm:rounded-2xl text-xs font-bold border transition-all flex items-center gap-1 sm:gap-1.5 shadow-md bg-emerald-600/15 hover:bg-emerald-600 text-emerald-300 hover:text-white border-emerald-500/40 active:scale-95"
+              title="Descargar el plano completo, góndolas y productos en Excel (.xlsx)"
+            >
+              <span className="material-symbols-outlined text-[16px] sm:text-[18px]">table_chart</span>
+              <span className="hidden sm:inline">Excel</span>
+            </button>
+
           </div>
         </div>
 
@@ -2105,6 +3092,13 @@ export default function MapaSupermercadoLeaflet({
                   title="Descargar respaldo JSON del mapa actual"
                 >
                   <span className="material-symbols-outlined text-[15px] sm:text-[17px]">download</span>
+                </button>
+                <button
+                  onClick={exportarPlanoExcel}
+                  className="p-1 rounded-lg sm:rounded-xl text-xs font-bold border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-600 hover:text-white transition-all"
+                  title="Exportar plano y catálogo a Excel (.xlsx)"
+                >
+                  <span className="material-symbols-outlined text-[15px] sm:text-[17px]">table_chart</span>
                 </button>
                 <button
                   onClick={() => importInputRef.current?.click()}
@@ -2208,10 +3202,10 @@ export default function MapaSupermercadoLeaflet({
       </div>
 
       {/* Área de Trabajo: Lienzo (Canvas) + Panel Lateral */}
-      <div className={`grid grid-cols-1 lg:grid-cols-4 gap-4 ${pantallaCompleta ? "flex-1 min-h-0 mt-3" : ""}`}>
+      <div className={`grid grid-cols-1 ${panelLateralVisible ? "xl:grid-cols-12 lg:grid-cols-3" : ""} gap-4 ${pantallaCompleta ? "flex-1 min-h-0 mt-3" : ""}`}>
         
         {/* LIENZO DE DIBUJO Y NAVEGACIÓN */}
-        <div className={`lg:col-span-3 ${pantallaCompleta ? "h-full min-h-0 flex flex-col" : ""}`}>
+        <div className={`${panelLateralVisible ? "xl:col-span-9 lg:col-span-2" : "w-full"} ${pantallaCompleta ? "h-full min-h-0 flex flex-col" : ""}`}>
           <div
             ref={containerRef}
             id="canvas-bg"
@@ -2506,22 +3500,60 @@ export default function MapaSupermercadoLeaflet({
               </g>
             </svg>
 
-            {/* Banner flotante de sector iluminado */}
+            {/* Banner flotante de sector iluminado o producto enfocado */}
             {spotlightActivo && modo === "interactivo" && (
-              <div className="absolute top-4 left-4 z-20 flex items-center gap-2.5 bg-slate-900/95 border border-pink-500/50 rounded-2xl px-4 py-2.5 shadow-2xl backdrop-blur-md animate-fadeIn">
-                <span className="w-2.5 h-2.5 rounded-full bg-pink-500 animate-ping"></span>
-                <div className="text-left">
-                  <div className="text-[10px] font-bold text-pink-300 uppercase tracking-wider">Sector Iluminado</div>
-                  <div className="text-xs font-black text-white">{spotlightActivo.nombre}</div>
+              <div className="absolute top-4 left-4 z-20 flex items-center gap-3 bg-slate-900/95 border-2 border-pink-500 rounded-2xl px-4 py-3 shadow-2xl backdrop-blur-md animate-fadeIn max-w-md">
+                <span className="w-3 h-3 rounded-full bg-pink-500 animate-ping shrink-0"></span>
+                <div className="text-left min-w-0">
+                  <div className="text-[10px] font-black text-pink-300 uppercase tracking-wider flex items-center gap-1.5 truncate">
+                    <span>🎯 {productoFocoInfo ? "PRODUCTO ENCONTRADO" : "GÓNDOLA SELECCIONADA"}</span>
+                    {(productoFocoInfo?.categoria || spotlightActivo.seccion) && (
+                      <span className="px-1.5 py-0.2 rounded bg-purple-500/20 text-purple-300 border border-purple-500/30 text-[9px]">
+                        {productoFocoInfo?.categoria || spotlightActivo.seccion}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-xs sm:text-sm font-black text-white truncate">
+                    {productoFocoInfo?.nombre || spotlightActivo.nombre || "Góndola del plano"}
+                  </div>
+                  <div className="text-[11px] text-amber-300 font-bold mt-0.5 flex items-center gap-1.5 truncate">
+                    <span className="material-symbols-outlined text-[14px] shrink-0">shelves</span>
+                    <span className="truncate">
+                      Ubicación: <strong>{spotlightActivo.codigo || (spotlightActivo.pasillo ? `Pasillo ${spotlightActivo.pasillo} ${spotlightActivo.lado && spotlightActivo.lado !== "Único" ? spotlightActivo.lado : ""}`.trim() : spotlightActivo.nombre)}</strong>
+                    </span>
+                    {spotlightActivo.nombre && (!spotlightActivo.codigo || !spotlightActivo.codigo.includes(spotlightActivo.nombre)) && (
+                      <span className="text-slate-400 font-normal shrink-0">({spotlightActivo.nombre})</span>
+                    )}
+                  </div>
                 </div>
                 <button
-                  onClick={() => setSpotlightActivo(null)}
-                  className="ml-2 w-5 h-5 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-slate-300 hover:text-white"
+                  onClick={() => { setSpotlightActivo(null); setProductoFocoInfo(null); }}
+                  className="ml-2 w-6 h-6 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-slate-300 hover:text-white shrink-0"
+                  title="Cerrar foco"
                 >
-                  <span className="material-symbols-outlined" style={{ fontSize: 13 }}>close</span>
+                  <span className="material-symbols-outlined" style={{ fontSize: 14 }}>close</span>
                 </button>
               </div>
             )}
+
+            {/* Botón flotante para alternar Panel Lateral */}
+            <div className="absolute top-4 right-4 z-20 flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setPanelLateralVisible(!panelLateralVisible)}
+                className={`px-3 py-1.5 rounded-2xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-2xl backdrop-blur-md border ${
+                  !panelLateralVisible
+                    ? "bg-indigo-600/90 text-white border-indigo-400 hover:bg-indigo-600"
+                    : "bg-slate-900/85 text-slate-300 border-white/10 hover:text-white hover:bg-slate-800"
+                }`}
+                title={panelLateralVisible ? "Ocultar panel lateral (Lienzo completo sin nada a los lados)" : "Mostrar panel lateral"}
+              >
+                <span className="material-symbols-outlined text-[16px]">
+                  {panelLateralVisible ? "dock_to_right" : "view_sidebar"}
+                </span>
+                <span>{panelLateralVisible ? "Ocultar Lateral" : "Abrir Panel"}</span>
+              </button>
+            </div>
 
             {/* Controles flotantes en esquina inferior derecha */}
             <div className="absolute bottom-4 right-4 z-20 flex items-center gap-2 bg-slate-900/90 border border-white/10 rounded-2xl p-1.5 shadow-xl backdrop-blur-md text-xs">
@@ -2541,59 +3573,211 @@ export default function MapaSupermercadoLeaflet({
         </div>
 
         {/* PANEL LATERAL: INSPECTOR DE PROPIEDADES (EDITOR) O DETALLE DE PASILLO (INTERACTIVO) */}
-        <div className={`lg:col-span-1 ${pantallaCompleta ? "h-full min-h-0 flex flex-col" : ""}`}>
+        {panelLateralVisible && (
+          <div className={`xl:col-span-3 lg:col-span-1 min-w-0 ${pantallaCompleta ? "h-full min-h-0 flex flex-col" : ""}`}>
           {modo === "editor" ? (
             /* INSPECTOR DE PROPIEDADES (MODO EDITOR) */
             <div 
-              className={`p-5 rounded-3xl border ${t.border} ${t.bgCard} shadow-lg h-full flex flex-col justify-between overflow-y-auto ${
+              className={`p-4 sm:p-5 rounded-3xl border ${t.border} ${t.bgCard} shadow-lg h-full flex flex-col justify-between overflow-y-auto ${
                 pantallaCompleta ? "max-h-full" : ""
               }`} 
               style={{ minHeight: pantallaCompleta ? "100%" : "680px" }}
             >
-              <div className="space-y-4">
-                <div className="flex items-center justify-between pb-3 border-b border-white/5">
-                  <div className="flex items-center gap-2">
-                    <span className="material-symbols-outlined text-amber-400" style={{ fontSize: 20 }}>tune</span>
-                    <h3 className={`font-black text-sm ${t.text}`}>Propiedades</h3>
-                  </div>
-                  {seleccionIds.length > 0 && (
-                    <div className="flex items-center gap-1.5">
-                      {/* Candadito al lado derecho en Propiedades */}
-                      <button
-                        type="button"
-                        onClick={toggleBloqueoSeleccionados}
-                        className={`px-2.5 py-1 rounded-xl border flex items-center gap-1.5 text-xs font-bold transition-all shadow-sm ${
-                          isTodosBloqueados
-                            ? "bg-amber-500/20 border-amber-500/50 text-amber-300 ring-2 ring-amber-500/30"
-                            : "bg-white/5 border-white/10 text-slate-400 hover:text-white hover:bg-white/10"
-                        }`}
-                        title={
-                          isTodosBloqueados
-                            ? "Módulo bloqueado con candado (no se puede mover por error). Haz clic para desbloquear."
-                            : "Bloquear con candado para evitar que se mueva por error."
-                        }
-                      >
-                        <span className="material-symbols-outlined text-[17px]">
-                          {isTodosBloqueados ? "lock" : "lock_open"}
+              <div className="space-y-3.5">
+                {/* 1. Selector Desplegable Principal de Panel */}
+                <div className="relative mb-1">
+                  <button
+                    type="button"
+                    onClick={() => setDesplegableTabsAbierto(prev => !prev)}
+                    className={`w-full flex items-center justify-between p-2.5 rounded-2xl border transition-all cursor-pointer shadow-lg backdrop-blur-md ${
+                      tabInspector === "propiedades"
+                        ? "bg-gradient-to-r from-amber-500/15 via-slate-900/95 to-slate-950 border-amber-500/40 hover:border-amber-400"
+                        : tabInspector === "categorizar"
+                          ? "bg-gradient-to-r from-emerald-500/15 via-slate-900/95 to-slate-950 border-emerald-500/40 hover:border-emerald-400"
+                          : "bg-gradient-to-r from-purple-500/15 via-slate-900/95 to-slate-950 border-purple-500/40 hover:border-purple-400"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 shadow-sm ${
+                        tabInspector === "propiedades"
+                          ? "bg-amber-500/20 text-amber-300 border border-amber-500/30"
+                          : tabInspector === "categorizar"
+                            ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30"
+                            : "bg-purple-500/20 text-purple-300 border border-purple-500/30"
+                      }`}>
+                        <span className="material-symbols-outlined text-[18px]">
+                          {tabInspector === "propiedades" ? "tune" : tabInspector === "categorizar" ? "location_on" : "inventory_2"}
                         </span>
-                        <span className="text-[11px]">
-                          {isTodosBloqueados ? "Bloqueado" : "Bloquear"}
-                        </span>
-                      </button>
-
-                      {/* Botón Eliminar */}
-                      <button
-                        onClick={eliminarSeleccionado}
-                        className="text-red-400 hover:text-red-300 p-1.5 rounded-xl hover:bg-red-500/10 flex items-center gap-1 text-xs transition-colors"
-                        title={seleccionIds.length > 1 ? `Eliminar ${seleccionIds.length} elementos (Supr)` : "Eliminar elemento (Supr)"}
-                      >
-                        <span className="material-symbols-outlined" style={{ fontSize: 18 }}>delete</span>
-                        {seleccionIds.length > 1 && <span className="font-bold">{seleccionIds.length}</span>}
-                      </button>
+                      </div>
+                      <div className="text-left min-w-0">
+                        <div className="text-[9px] font-black tracking-wider uppercase text-slate-400 leading-none mb-0.5">
+                          Panel de Edición
+                        </div>
+                        <div className="text-xs font-black text-white flex items-center gap-1.5 truncate">
+                          <span>
+                            {tabInspector === "propiedades" && "⚙️ Propiedades"}
+                            {tabInspector === "categorizar" && "🏷️ Categorizar (Pasillos)"}
+                            {tabInspector === "productos" && "📦 Asignar Productos"}
+                          </span>
+                          {tabInspector === "productos" && elementoSeleccionado && productosEnGondolaActual.length > 0 && (
+                            <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-purple-500/40 text-purple-200 border border-purple-400/40 font-extrabold shrink-0">
+                              {productosEnGondolaActual.length}
+                            </span>
+                          )}
+                        </div>
+                      </div>
                     </div>
+                    <div className="flex items-center gap-1 text-slate-400 shrink-0 pl-1.5">
+                      <span className="text-[10px] font-bold text-slate-400/80 uppercase hidden xs:inline">Cambiar</span>
+                      <span className={`material-symbols-outlined text-[20px] transition-transform duration-200 ${
+                        desplegableTabsAbierto ? "rotate-180 text-amber-400" : ""
+                      }`}>
+                        expand_more
+                      </span>
+                    </div>
+                  </button>
+
+                  {/* Menú Flotante Desplegable */}
+                  {desplegableTabsAbierto && (
+                    <>
+                      <div className="fixed inset-0 z-40" onClick={() => setDesplegableTabsAbierto(false)} />
+                      <div className="absolute top-full left-0 right-0 mt-1.5 z-50 p-2 bg-slate-900/98 backdrop-blur-2xl border border-white/20 rounded-2xl shadow-2xl space-y-1.5 animate-fadeIn">
+                        <div className="px-2 py-1 text-[10px] font-black uppercase tracking-wider text-slate-400 border-b border-white/10 flex items-center justify-between">
+                          <span>Seleccionar Panel</span>
+                          <span className="text-slate-500 font-normal">3 opciones</span>
+                        </div>
+
+                        {/* 1. Propiedades */}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTabInspector("propiedades");
+                            setDesplegableTabsAbierto(false);
+                          }}
+                          className={`w-full flex items-center justify-between p-2.5 rounded-xl border transition-all text-left cursor-pointer ${
+                            tabInspector === "propiedades"
+                              ? "bg-amber-500/20 text-amber-200 border-amber-500/50 shadow-md"
+                              : "bg-white/[0.03] border-white/5 text-slate-300 hover:bg-white/10 hover:text-white hover:border-white/20"
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                              <span className="material-symbols-outlined text-[18px]">tune</span>
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-xs font-black text-white">⚙️ Propiedades del Módulo</div>
+                              <div className="text-[10px] text-slate-400 truncate">Nombre, dimensiones, colores y bloqueo</div>
+                            </div>
+                          </div>
+                          {tabInspector === "propiedades" && (
+                            <span className="material-symbols-outlined text-amber-400 text-[18px] shrink-0">check_circle</span>
+                          )}
+                        </button>
+
+                        {/* 2. Categorizar */}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTabInspector("categorizar");
+                            setDesplegableTabsAbierto(false);
+                          }}
+                          className={`w-full flex items-center justify-between p-2.5 rounded-xl border transition-all text-left cursor-pointer ${
+                            tabInspector === "categorizar"
+                              ? "bg-emerald-500/20 text-emerald-200 border-emerald-500/50 shadow-md"
+                              : "bg-white/[0.03] border-white/5 text-slate-300 hover:bg-white/10 hover:text-white hover:border-white/20"
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                              <span className="material-symbols-outlined text-[18px]">location_on</span>
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-xs font-black text-white">🏷️ Categorizar Ubicación</div>
+                              <div className="text-[10px] text-slate-400 truncate">Asignar Pasillo (Izq/Der) o Góndola</div>
+                            </div>
+                          </div>
+                          {tabInspector === "categorizar" && (
+                            <span className="material-symbols-outlined text-emerald-400 text-[18px] shrink-0">check_circle</span>
+                          )}
+                        </button>
+
+                        {/* 3. Asignar Productos */}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTabInspector("productos");
+                            setDesplegableTabsAbierto(false);
+                          }}
+                          className={`w-full flex items-center justify-between p-2.5 rounded-xl border transition-all text-left cursor-pointer ${
+                            tabInspector === "productos"
+                              ? "bg-purple-500/20 text-purple-200 border-purple-500/50 shadow-md"
+                              : "bg-white/[0.03] border-white/5 text-slate-300 hover:bg-white/10 hover:text-white hover:border-white/20"
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 bg-purple-500/20 text-purple-300 border border-purple-500/30">
+                              <span className="material-symbols-outlined text-[18px]">inventory_2</span>
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-xs font-black text-white flex items-center gap-1.5">
+                                <span>📦 Asignar Productos</span>
+                                {elementoSeleccionado && productosEnGondolaActual.length > 0 && (
+                                  <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-purple-500/30 text-purple-200 border border-purple-500/40 font-extrabold">
+                                    {productosEnGondolaActual.length}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-slate-400 truncate">Vincular productos del inventario con 1 clic</div>
+                            </div>
+                          </div>
+                          {tabInspector === "productos" && (
+                            <span className="material-symbols-outlined text-purple-400 text-[18px] shrink-0">check_circle</span>
+                          )}
+                        </button>
+                      </div>
+                    </>
                   )}
                 </div>
 
+                {/* 2. Barra de Estado / Selección si hay elementos seleccionados */}
+                {seleccionIds.length > 0 && (
+                  <div className="flex items-center justify-between pb-2 border-b border-white/10">
+                    <span className="text-[11px] font-bold text-amber-300 flex items-center gap-1.5 truncate pr-2">
+                      <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0"></span>
+                      <span className="truncate">
+                        {seleccionIds.length > 1
+                          ? `${seleccionIds.length} módulos seleccionados`
+                          : (elementoSeleccionado?.nombre || elementoSeleccionado?.codigo || elementoSeleccionado?.gondola || "Módulo seleccionado")}
+                      </span>
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={toggleBloqueoSeleccionados}
+                        className={`px-2 py-0.5 rounded-lg border flex items-center gap-1 text-[11px] font-bold transition-all cursor-pointer ${
+                          isTodosBloqueados
+                            ? "bg-amber-500/20 border-amber-500/50 text-amber-300"
+                            : "bg-white/5 border-white/10 text-slate-400 hover:text-white"
+                        }`}
+                        title={isTodosBloqueados ? "Desbloquear" : "Bloquear con candado"}
+                      >
+                        <span className="material-symbols-outlined text-[14px]">
+                          {isTodosBloqueados ? "lock" : "lock_open"}
+                        </span>
+                        <span>{isTodosBloqueados ? "Fijado" : "Fijar"}</span>
+                      </button>
+                      <button
+                        onClick={eliminarSeleccionado}
+                        className="text-red-400 hover:text-red-300 p-1 rounded-lg hover:bg-red-500/10 transition-colors cursor-pointer"
+                        title="Eliminar seleccionado"
+                      >
+                        <span className="material-symbols-outlined text-[16px]">delete</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* 3. Contenido según Selección y Pestaña Activa */}
                 {seleccionIds.length > 1 ? (
                   /* PANEL DE SELECCIÓN MÚLTIPLE */
                   <div className="space-y-4 animate-fadeIn">
@@ -2607,33 +3791,17 @@ export default function MapaSupermercadoLeaflet({
                       </div>
                       <button
                         onClick={() => setSeleccionIds([])}
-                        className="text-[11px] font-bold text-slate-400 hover:text-white px-2 py-1 rounded-lg hover:bg-white/10 transition-colors"
+                        className="text-[11px] font-bold text-slate-400 hover:text-white px-2 py-1 rounded-lg hover:bg-white/10 transition-colors cursor-pointer"
                       >
                         Limpiar
                       </button>
                     </div>
 
-                    {/* Botón Bloquear / Desbloquear Selección en Grupo */}
-                    <button
-                      type="button"
-                      onClick={toggleBloqueoSeleccionados}
-                      className={`w-full py-2 px-3 rounded-xl text-xs font-bold border flex items-center justify-center gap-2 transition-all shadow-sm ${
-                        isTodosBloqueados
-                          ? "bg-amber-500/20 border-amber-500/40 text-amber-300 ring-2 ring-amber-500/30"
-                          : "bg-white/5 border-white/10 text-slate-300 hover:text-white hover:bg-white/10"
-                      }`}
-                    >
-                      <span className="material-symbols-outlined text-[17px]">
-                        {isTodosBloqueados ? "lock" : "lock_open"}
-                      </span>
-                      <span>{isTodosBloqueados ? `Desbloquear ${seleccionIds.length} módulos (permitir mover)` : `Bloquear ${seleccionIds.length} módulos con candado`}</span>
-                    </button>
-
                     {/* Copiar y Pegar en Grupo */}
                     <div className="grid grid-cols-2 gap-1.5">
                       <button
                         onClick={copiarSeleccionado}
-                        className="py-2.5 px-2 rounded-xl text-xs font-bold border border-blue-500/30 bg-blue-500/15 hover:bg-blue-500/25 text-blue-200 flex items-center justify-center gap-1.5 transition-all shadow-md"
+                        className="py-2 px-2 rounded-xl text-xs font-bold border border-blue-500/30 bg-blue-500/15 hover:bg-blue-500/25 text-blue-200 flex items-center justify-center gap-1.5 transition-all shadow-md cursor-pointer"
                         title="Copiar todos los módulos seleccionados (Ctrl+C)"
                       >
                         <span className="material-symbols-outlined" style={{ fontSize: 16 }}>content_copy</span>
@@ -2642,94 +3810,110 @@ export default function MapaSupermercadoLeaflet({
                       <button
                         onClick={pegarElemento}
                         disabled={!portapapeles || (Array.isArray(portapapeles) && portapapeles.length === 0)}
-                        className={`py-2.5 px-2 rounded-xl text-xs font-bold border transition-all flex items-center justify-center gap-1.5 shadow-md ${
+                        className={`py-2 px-2 rounded-xl text-xs font-bold border transition-all flex items-center justify-center gap-1.5 shadow-md ${
                           portapapeles
                             ? "border-purple-500/40 bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 cursor-pointer"
                             : "border-white/5 bg-white/5 opacity-40 cursor-not-allowed text-slate-400"
                         }`}
-                        title="Pegar elementos del portapapeles (Ctrl+V)"
                       >
                         <span className="material-symbols-outlined" style={{ fontSize: 16 }}>content_paste</span>
                         <span>Pegar (Ctrl+V)</span>
                       </button>
                     </div>
 
-                    {/* Duplicar Grupo */}
-                    <div className="space-y-1 pt-1">
-                      <span className={`text-[10px] font-bold ${t.textSecondary} uppercase tracking-wider block`}>
-                        Duplicar grupo completo:
-                      </span>
-                      <div className="grid grid-cols-2 gap-1.5">
+                    {/* Asignar Pasillo a Selección */}
+                    <div className="p-3 rounded-2xl border border-amber-500/30 bg-amber-500/5 space-y-2">
+                      <label className="text-[10px] font-black uppercase tracking-wider text-amber-300 block">
+                        Asignar Pasillo a Selección ({seleccionIds.length} módulos):
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          id="bulk-pasillo-input"
+                          placeholder="Ej: 9-D"
+                          className={`flex-1 p-2 rounded-xl ${t.bgInput} border border-amber-500/30 text-xs font-bold text-amber-300 focus:outline-none`}
+                        />
                         <button
-                          onClick={() => duplicarSeleccionado("arriba")}
-                          className="py-1.5 px-2 rounded-xl text-xs font-bold border border-white/10 bg-white/5 hover:bg-white/10 text-white flex items-center justify-center gap-1.5 transition-all shadow-sm hover:scale-[1.02]"
-                          title="Duplicar hacia arriba (Ctrl+Shift+D)"
+                          type="button"
+                          onClick={() => {
+                            const input = document.getElementById("bulk-pasillo-input");
+                            if (input && input.value.trim()) {
+                              updatePasilloYLadoEnLote(input.value.trim(), undefined);
+                            }
+                          }}
+                          className="px-3 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded-xl text-xs cursor-pointer"
                         >
-                          <span className="material-symbols-outlined" style={{ fontSize: 16 }}>north</span>
-                          <span>Arriba</span>
+                          Asignar
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1">
+                        <button
+                          type="button"
+                          onClick={() => updatePasilloYLadoEnLote(undefined, "Izquierdo")}
+                          className="py-1 rounded-lg text-[10px] font-bold border border-white/10 bg-white/5 text-slate-300 hover:text-white cursor-pointer"
+                        >
+                          ⬅️ Izq
                         </button>
                         <button
-                          onClick={() => duplicarSeleccionado("abajo")}
-                          className="py-1.5 px-2 rounded-xl text-xs font-bold border border-white/10 bg-white/5 hover:bg-white/10 text-white flex items-center justify-center gap-1.5 transition-all shadow-sm hover:scale-[1.02]"
-                          title="Duplicar hacia abajo (Ctrl+D)"
+                          type="button"
+                          onClick={() => updatePasilloYLadoEnLote(undefined, "Derecho")}
+                          className="py-1 rounded-lg text-[10px] font-bold border border-white/10 bg-white/5 text-slate-300 hover:text-white cursor-pointer"
                         >
-                          <span className="material-symbols-outlined" style={{ fontSize: 16 }}>south</span>
-                          <span>Abajo</span>
+                          ➡️ Der
                         </button>
                         <button
-                          onClick={() => duplicarSeleccionado("izquierda")}
-                          className="py-1.5 px-2 rounded-xl text-xs font-bold border border-white/10 bg-white/5 hover:bg-white/10 text-white flex items-center justify-center gap-1.5 transition-all shadow-sm hover:scale-[1.02]"
-                          title="Duplicar hacia la izquierda (Alt+←)"
+                          type="button"
+                          onClick={() => updatePasilloYLadoEnLote(undefined, "Único")}
+                          className="py-1 rounded-lg text-[10px] font-bold border border-white/10 bg-white/5 text-slate-300 hover:text-white cursor-pointer"
                         >
-                          <span className="material-symbols-outlined" style={{ fontSize: 16 }}>west</span>
-                          <span>Izquierda</span>
-                        </button>
-                        <button
-                          onClick={() => duplicarSeleccionado("derecha")}
-                          className="py-1.5 px-2 rounded-xl text-xs font-bold border border-white/10 bg-white/5 hover:bg-white/10 text-white flex items-center justify-center gap-1.5 transition-all shadow-sm hover:scale-[1.02]"
-                          title="Duplicar hacia la derecha (Alt+→)"
-                        >
-                          <span className="material-symbols-outlined" style={{ fontSize: 16 }}>east</span>
-                          <span>Derecha</span>
+                          🔘 Único
                         </button>
                       </div>
                     </div>
 
-                    {/* Girar Módulos Seleccionados en Lote */}
-                    <div className="p-3 rounded-2xl border border-purple-500/20 bg-purple-500/5 space-y-2">
-                      <label className="text-[10px] font-bold text-purple-300 uppercase tracking-wider flex items-center gap-1">
-                        <span className="material-symbols-outlined text-[13px]">rotate_right</span>
-                        <span>Girar selección ({seleccionIds.length}):</span>
+                    {/* Asignar Góndolas en Lote / Auto-numerar */}
+                    <div className="p-3 rounded-2xl border border-amber-500/30 bg-amber-500/5 space-y-2">
+                      <label className="text-[10px] font-black uppercase tracking-wider text-amber-300 block">
+                        Asignar Góndolas a Selección ({seleccionIds.length} módulos):
                       </label>
-                      <div className="grid grid-cols-4 gap-1">
-                        {[
-                          { label: "-90°", delta: -90 },
-                          { label: "-45°", delta: -45 },
-                          { label: "-15°", delta: -15 },
-                          { label: "0°", reset: true },
-                          { label: "+15°", delta: 15 },
-                          { label: "+45°", delta: 45 },
-                          { label: "+90°", delta: 90 }
-                        ].map((btn) => (
-                          <button
-                            key={btn.label}
-                            type="button"
-                            onClick={() => {
-                              setElementos(prev => {
-                                const next = prev.map(el => {
-                                  if (!seleccionIds.includes(el.id) || el.bloqueado) return el;
-                                  const nextDeg = btn.reset ? 0 : (((el.rotacion || 0) + btn.delta) % 360 + 360) % 360;
-                                  return { ...el, rotacion: nextDeg };
-                                });
-                                pushHistory(next);
-                                return next;
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          id="bulk-gondola-input"
+                          defaultValue={`Góndola ${seccionActivaElemento || "Sector"}`}
+                          placeholder="Ej: Góndola Carnicería"
+                          className={`flex-1 p-2 rounded-xl ${t.bgInput} border border-amber-500/30 text-xs font-bold text-amber-300 focus:outline-none`}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const input = document.getElementById("bulk-gondola-input");
+                            const baseName = (input?.value || "Góndola").trim();
+                            if (!baseName) return;
+                            setElementos(prev => {
+                              let count = 1;
+                              const next = prev.map(el => {
+                                if (!seleccionIds.includes(el.id)) return el;
+                                const assigned = `${baseName} ${count++}`;
+                                return {
+                                  ...el,
+                                  tipoUbicacion: "gondola",
+                                  gondola: assigned,
+                                  codigo: assigned,
+                                  pasillo: "",
+                                  lado: ""
+                                };
                               });
-                            }}
-                            className="py-1 rounded-lg text-[11px] font-bold border border-purple-500/30 bg-purple-500/10 hover:bg-purple-500/25 text-purple-200 transition-all"
-                          >
-                            {btn.label}
-                          </button>
-                        ))}
+                              pushHistory(next);
+                              return next;
+                            });
+                            toast.success(`Góndolas numeradas correlativamente (1 a ${seleccionIds.length})`);
+                          }}
+                          className="px-2.5 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded-xl text-xs shrink-0 cursor-pointer"
+                          title="Numerar correlativamente cada módulo (ej: Góndola 1, 2, 3...)"
+                        >
+                          1, 2, 3...
+                        </button>
                       </div>
                     </div>
 
@@ -2738,194 +3922,55 @@ export default function MapaSupermercadoLeaflet({
                       <label className={`text-[10px] font-bold ${t.textSecondary} uppercase tracking-wider block`}>
                         Cambiar sección en lote:
                       </label>
-                      <select
-                        onChange={(e) => {
-                          const sec = e.target.value;
-                          if (!sec) return;
-                          setElementos(prev => {
-                            const next = prev.map(el => {
-                              if (!seleccionIds.includes(el.id)) return el;
-                              return {
-                                ...el,
-                                seccion: sec,
-                                color: SECCION_COLORES[sec] || el.color
-                              };
-                            });
-                            pushHistory(next);
-                            return next;
-                          });
-                          toast.success(`Sección cambiada a "${sec}" en ${seleccionIds.length} módulos`);
-                        }}
-                        defaultValue=""
-                        className={`w-full p-2 rounded-xl ${t.bgInput} border ${t.border} text-xs font-bold ${t.text} focus:outline-none`}
-                      >
-                        <option value="" disabled>Seleccionar sección para todos...</option>
-                        {SECCIONES_LISTA.map(sec => (
-                          <option key={sec} value={sec}>{sec}</option>
-                        ))}
-                      </select>
-                    </div>
-
-                    {/* Cambiar Color en Lote */}
-                    <div className="p-3 rounded-2xl border border-white/10 bg-white/5 space-y-2">
-                      <div className="flex items-center justify-between">
-                        <label className={`text-[10px] font-bold ${t.textSecondary} uppercase tracking-wider block`}>
-                          Color en lote ({seleccionIds.length} módulos):
-                        </label>
-                        {coloresRecientes.length > 0 && (
-                          <span className="text-[10px] text-pink-400 font-semibold flex items-center gap-1">
-                            <span className="material-symbols-outlined text-[12px]">colorize</span>
-                            Recientes ({coloresRecientes.length}/3)
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="flex items-center gap-2">
-                        <input
-                          id="multi-color-picker"
-                          type="color"
-                          defaultValue="#3b82f6"
+                      <div className="relative group">
+                        <span className="material-symbols-outlined text-[17px] text-amber-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none transition-colors group-hover:text-amber-300">
+                          category
+                        </span>
+                        <select
                           onChange={(e) => {
-                            const val = e.target.value;
-                            agregarColorReciente(val);
+                            const sec = e.target.value;
+                            if (!sec) return;
                             setElementos(prev => {
-                              const next = prev.map(el => seleccionIds.includes(el.id) ? { ...el, color: val } : el);
+                              const next = prev.map(el => {
+                                if (!seleccionIds.includes(el.id)) return el;
+                                return {
+                                  ...el,
+                                  seccion: sec,
+                                  color: getSeccionColor(sec)
+                                };
+                              });
                               pushHistory(next);
                               return next;
                             });
+                            toast.success(`Sección cambiada a "${sec}" en ${seleccionIds.length} módulos`);
                           }}
-                          onBlur={(e) => agregarColorRecienteInmediato(e.target.value)}
-                          className="w-8 h-8 rounded-lg cursor-pointer border border-white/20 bg-transparent p-0 transition-transform hover:scale-105"
-                          title="Abrir selector de color o tintero"
-                        />
-
-                        {typeof window !== "undefined" && "EyeDropper" in window && (
-                          <button
-                            type="button"
-                            onClick={() => activarCuentagotas(true)}
-                            className="w-8 h-8 rounded-lg border border-pink-500/40 bg-pink-500/10 hover:bg-pink-500/25 text-pink-300 flex items-center justify-center transition-all hover:scale-105 shadow-sm"
-                            title="Tomar color con tintero y aplicar al grupo"
-                          >
-                            <span className="material-symbols-outlined text-[18px]">colorize</span>
-                          </button>
-                        )}
-
-                        <div className="flex flex-wrap gap-1 items-center">
-                          {["#3b82f6", "#a855f7", "#ef4444", "#eab308", "#22c55e", "#f97316", "#06b6d4"].map(c => (
-                            <button
-                              key={c}
-                              type="button"
-                              onClick={() => {
-                                setElementos(prev => {
-                                  const next = prev.map(el => seleccionIds.includes(el.id) ? { ...el, color: c } : el);
-                                  pushHistory(next);
-                                  return next;
-                                });
-                                toast.success(`Color aplicado a ${seleccionIds.length} módulos`);
-                              }}
-                              style={{ backgroundColor: c }}
-                              className="w-5 h-5 rounded-full border border-white/20 hover:scale-110 transition-transform"
-                              title={`Aplicar ${c}`}
-                            />
+                          defaultValue=""
+                          className="w-full pl-9 pr-9 py-2.5 rounded-xl bg-slate-900/90 hover:bg-slate-800/90 border border-white/10 hover:border-amber-400/50 focus:border-amber-400 focus:ring-2 focus:ring-amber-500/20 text-xs font-bold text-slate-100 appearance-none transition-all shadow-inner cursor-pointer"
+                        >
+                          <option value="" disabled className="bg-slate-900 text-slate-400">Seleccionar sección para todos...</option>
+                          {seccionesDisponibles.map(sec => (
+                            <option key={sec} value={sec} className="bg-slate-900 text-slate-100 py-1.5">{sec}</option>
                           ))}
-                        </div>
-                      </div>
-
-                      {/* Fila de hasta 3 Colores Recientes del Tintero */}
-                      <div className="pt-2 border-t border-white/10">
-                        <div className="flex items-center justify-between mb-1.5">
-                          <span className="text-[10px] font-bold text-slate-300 flex items-center gap-1">
-                            <span className="material-symbols-outlined text-[13px] text-pink-400">colorize</span>
-                            <span>Recientes del Tintero (máx 3):</span>
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          {[0, 1, 2].map((slotIdx) => {
-                            const recColor = coloresRecientes[slotIdx];
-                            if (recColor) {
-                              return (
-                                <button
-                                  key={`multi_rec_${recColor}_${slotIdx}`}
-                                  type="button"
-                                  onClick={() => {
-                                    setElementos(prev => {
-                                      const next = prev.map(el => seleccionIds.includes(el.id) ? { ...el, color: recColor } : el);
-                                      pushHistory(next);
-                                      return next;
-                                    });
-                                    toast.success(`Color ${recColor} aplicado a ${seleccionIds.length} módulos`);
-                                  }}
-                                  style={{ backgroundColor: recColor }}
-                                  className="w-7 h-7 rounded-lg border border-white/30 hover:scale-110 flex items-center justify-center transition-all shadow-sm"
-                                  title={`Aplicar color reciente: ${recColor}`}
-                                />
-                              );
-                            }
-                            return (
-                              <div
-                                key={`multi_slot_${slotIdx}`}
-                                className="w-7 h-7 rounded-lg border border-dashed border-white/20 bg-white/5 flex items-center justify-center text-[10px] text-slate-500 font-mono"
-                                title="Espacio disponible para color del tintero"
-                              >
-                                {slotIdx + 1}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Cambiar Color de Texto en Lote */}
-                    <div className="p-3 rounded-2xl border border-white/10 bg-white/5 space-y-1.5">
-                      <label className={`text-[10px] font-bold ${t.textSecondary} uppercase tracking-wider block`}>
-                        Color del texto en lote ({seleccionIds.length} módulos):
-                      </label>
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setElementos(prev => {
-                              const next = prev.map(el => seleccionIds.includes(el.id) ? { ...el, textColor: "#090d16" } : el);
-                              pushHistory(next);
-                              return next;
-                            });
-                            toast.success(`Letra negra aplicada a ${seleccionIds.length} módulos`);
-                          }}
-                          className="py-1.5 px-2 rounded-xl border border-white/10 bg-black/50 hover:bg-black/80 text-white flex items-center justify-center gap-1.5 text-xs font-bold transition-all shadow-sm"
-                        >
-                          <span className="w-3.5 h-3.5 rounded-full bg-black border border-white/40 shadow-inner"></span>
-                          <span>Letra Negra</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setElementos(prev => {
-                              const next = prev.map(el => seleccionIds.includes(el.id) ? { ...el, textColor: "#ffffff" } : el);
-                              pushHistory(next);
-                              return next;
-                            });
-                            toast.success(`Letra blanca aplicada a ${seleccionIds.length} módulos`);
-                          }}
-                          className="py-1.5 px-2 rounded-xl border border-white/10 bg-white/10 hover:bg-white/20 text-white flex items-center justify-center gap-1.5 text-xs font-bold transition-all shadow-sm"
-                        >
-                          <span className="w-3.5 h-3.5 rounded-full bg-white border border-black/30 shadow-sm"></span>
-                          <span>Letra Blanca</span>
-                        </button>
+                        </select>
+                        <span className="material-symbols-outlined text-[18px] text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none transition-transform group-hover:text-white">
+                          unfold_more
+                        </span>
                       </div>
                     </div>
 
                     {/* Eliminar Grupo */}
                     <button
                       onClick={eliminarSeleccionado}
-                      className="w-full py-2.5 rounded-xl text-xs font-bold border border-red-500/30 bg-red-500/10 hover:bg-red-500/20 text-red-200 flex items-center justify-center gap-1.5 transition-all mt-3"
+                      className="w-full py-2.5 rounded-xl text-xs font-bold border border-red-500/30 bg-red-500/10 hover:bg-red-500/20 text-red-200 flex items-center justify-center gap-1.5 transition-all mt-3 cursor-pointer"
                     >
                       <span className="material-symbols-outlined" style={{ fontSize: 16 }}>delete</span>
                       <span>Eliminar {seleccionIds.length} módulos (Supr)</span>
                     </button>
                   </div>
-                ) : elementoSeleccionado ? (
-                  <div className="space-y-3.5 animate-fadeIn">
-                    {elementoSeleccionado.tipo === "linea" ? (
+                ) : tabInspector === "propiedades" ? (
+                  /* PESTAÑA 1: PROPIEDADES */
+                  elementoSeleccionado ? (
+                    elementoSeleccionado.tipo === "linea" ? (
                       <div className="p-3 rounded-2xl border border-slate-500/30 bg-slate-800/40 space-y-2.5">
                         <div className="flex items-center justify-between">
                           <span className="text-[11px] font-black text-slate-200 uppercase tracking-wider flex items-center gap-1.5">
@@ -2934,7 +3979,6 @@ export default function MapaSupermercadoLeaflet({
                           </span>
                           <span className="text-[10px] text-slate-400">Solo visual</span>
                         </div>
-
                         <div>
                           <label className={`text-[10px] font-bold ${t.textSecondary} block mb-1`}>Dirección / Forma:</label>
                           <div className="grid grid-cols-5 gap-1">
@@ -2971,7 +4015,6 @@ export default function MapaSupermercadoLeaflet({
                                     return next;
                                   });
                                 }}
-                                title={op.title}
                                 className={`py-1.5 rounded-lg text-xs font-black border transition-all ${
                                   (elementoSeleccionado.orientacion || "h") === op.id
                                     ? "bg-purple-600 text-white border-purple-400"
@@ -2983,471 +4026,1285 @@ export default function MapaSupermercadoLeaflet({
                             ))}
                           </div>
                         </div>
-
-                        <div className="grid grid-cols-2 gap-2">
-                          <div>
-                            <label className={`text-[10px] font-bold ${t.textSecondary} block mb-1`}>Grosor:</label>
-                            <div className="flex gap-1">
-                              {[2, 3, 5, 8].map(g => (
-                                <button
-                                  key={g}
-                                  type="button"
-                                  onClick={() => updateElemento("grosor", g)}
-                                  className={`flex-1 py-1 rounded-lg text-[10px] font-bold border transition-all ${
-                                    (elementoSeleccionado.grosor || 3) === g
-                                      ? "bg-amber-500 text-black border-amber-300"
-                                      : `${t.bgInput} ${t.textSecondary} ${t.border} hover:text-white`
-                                  }`}
-                                >
-                                  {g}px
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-                          <div>
-                            <label className={`text-[10px] font-bold ${t.textSecondary} block mb-1`}>Trazo:</label>
-                            <div className="grid grid-cols-2 gap-1">
-                              {[
-                                { id: "solid", label: "Sólida" },
-                                { id: "dashed", label: "Punteada" }
-                              ].map(st => (
-                                <button
-                                  key={st.id}
-                                  type="button"
-                                  onClick={() => updateElemento("estiloLinea", st.id)}
-                                  className={`py-1 rounded-lg text-[10px] font-bold border transition-all ${
-                                    (elementoSeleccionado.estiloLinea || "solid") === st.id
-                                      ? "bg-amber-500 text-black border-amber-300"
-                                      : `${t.bgInput} ${t.textSecondary} ${t.border} hover:text-white`
-                                  }`}
-                                >
-                                  {st.label}
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-                        </div>
                       </div>
                     ) : (
-                      <>
-                        {/* Nombre */}
+                      <div className="space-y-3 animate-fadeIn">
+                        {/* Nombre / Etiqueta visible en el mapa */}
                         <div>
-                          <label className={`text-[11px] font-bold ${t.textSecondary} block mb-1`}>Nombre / Etiqueta:</label>
+                          <label className={`text-[11px] font-bold ${t.textSecondary} block mb-1`}>
+                            Nombre / Etiqueta visible en plano:
+                          </label>
                           <input
                             type="text"
                             value={elementoSeleccionado.nombre || ""}
                             onChange={(e) => updateElemento("nombre", e.target.value)}
-                            placeholder="Ej: Pasillo 14-A"
+                            placeholder="Ej: VINOS, BEBIDAS, GALLETAS..."
                             className={`w-full p-2.5 rounded-xl ${t.bgInput} border ${t.border} text-xs font-bold ${t.text} focus:border-amber-400 focus:outline-none`}
                           />
                         </div>
 
-                        {/* Sección */}
+                        {/* Sección / Categoría */}
                         <div>
-                          <label className={`text-[11px] font-bold ${t.textSecondary} block mb-1`}>Sección / Categoría:</label>
-                          <select
-                            value={elementoSeleccionado.seccion || "Abarrotes"}
-                            onChange={(e) => updateElemento("seccion", e.target.value)}
-                            className={`w-full p-2.5 rounded-xl ${t.bgInput} border ${t.border} text-xs font-bold ${t.text} focus:border-amber-400 focus:outline-none`}
-                          >
-                            {SECCIONES_LISTA.map(sec => (
-                              <option key={sec} value={sec}>{sec}</option>
-                            ))}
-                          </select>
+                          <label className={`text-[11px] font-bold ${t.textSecondary} block mb-1`}>
+                            Sección / Categoría:
+                          </label>
+                          <div className="relative group">
+                            <span className="material-symbols-outlined text-[17px] text-amber-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none transition-colors group-hover:text-amber-300">
+                              category
+                            </span>
+                            <select
+                              value={elementoSeleccionado.seccion || "Abarrotes"}
+                              onChange={(e) => updateElemento("seccion", e.target.value)}
+                              className="w-full pl-9 pr-9 py-2.5 rounded-xl bg-slate-900/90 hover:bg-slate-800/90 border border-white/10 hover:border-amber-400/50 focus:border-amber-400 focus:ring-2 focus:ring-amber-500/20 text-xs font-bold text-slate-100 appearance-none transition-all shadow-inner cursor-pointer"
+                            >
+                              {seccionesDisponibles.map(sec => (
+                                <option key={sec} value={sec} className="bg-slate-900 text-slate-100 py-1.5">{sec}</option>
+                              ))}
+                            </select>
+                            <span className="material-symbols-outlined text-[18px] text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none transition-transform group-hover:text-white">
+                              unfold_more
+                            </span>
+                          </div>
                         </div>
-                      </>
-                    )}
 
-                    {/* Color */}
-                    <div>
-                      <div className="flex items-center justify-between mb-1.5">
-                        <label className={`text-[11px] font-bold ${t.textSecondary}`}>
-                          {elementoSeleccionado.tipo === "linea" ? "Color de la línea:" : "Color de la góndola:"}
-                        </label>
-                        {coloresRecientes.length > 0 && (
-                          <span className="text-[10px] text-pink-400 font-semibold flex items-center gap-1">
-                            <span className="material-symbols-outlined text-[12px]">colorize</span>
-                            Recientes ({coloresRecientes.length}/3)
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="flex items-center gap-2">
-                        <input
-                          id="single-color-picker"
-                          type="color"
-                          value={elementoSeleccionado.color || "#3b82f6"}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            updateElemento("color", val);
-                            agregarColorReciente(val);
-                          }}
-                          onBlur={(e) => agregarColorRecienteInmediato(e.target.value)}
-                          className="w-8 h-8 rounded-lg cursor-pointer border border-white/20 bg-transparent p-0 transition-transform hover:scale-105"
-                          title="Abrir selector de color o tintero"
-                        />
-
-                        {typeof window !== "undefined" && "EyeDropper" in window && (
+                        {/* Tarjeta Resumen de Ubicación y acceso directo */}
+                        <div className="p-3 rounded-2xl border border-white/10 bg-white/5 flex items-center justify-between text-xs gap-2">
+                          <div className="min-w-0">
+                            <span className="text-[10px] text-slate-400 block font-bold uppercase tracking-wider">
+                              Ubicación asignada:
+                            </span>
+                            <span className={`font-extrabold truncate block ${ubicacionElementoSeleccionado ? "text-emerald-400" : "text-amber-400"}`}>
+                              {ubicacionElementoSeleccionado || "⚠️ Sin pasillo/góndola"}
+                            </span>
+                          </div>
                           <button
                             type="button"
-                            onClick={() => activarCuentagotas(false)}
-                            className="w-8 h-8 rounded-lg border border-pink-500/40 bg-pink-500/10 hover:bg-pink-500/25 text-pink-300 flex items-center justify-center transition-all hover:scale-105 shadow-sm"
-                            title="Tomar color con tintero de la pantalla"
+                            onClick={() => setTabInspector(ubicacionElementoSeleccionado ? "productos" : "categorizar")}
+                            className="px-2.5 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 text-[11px] font-bold shrink-0 transition-colors cursor-pointer"
                           >
-                            <span className="material-symbols-outlined text-[18px]">colorize</span>
+                            {ubicacionElementoSeleccionado ? "Ver Productos →" : "Categorizar →"}
                           </button>
-                        )}
+                        </div>
 
-                        <div className="flex flex-wrap gap-1 items-center">
-                          {["#3b82f6", "#a855f7", "#ef4444", "#eab308", "#22c55e", "#f97316", "#06b6d4"].map(c => (
-                            <button
-                              key={c}
-                              type="button"
-                              onClick={() => updateElemento("color", c)}
-                              style={{ backgroundColor: c }}
-                              className={`w-5 h-5 rounded-full border transition-transform ${
-                                (elementoSeleccionado.color || "").toLowerCase() === c.toLowerCase()
-                                  ? "border-white scale-125 ring-2 ring-blue-500"
-                                  : "border-white/20 hover:scale-110"
-                              }`}
-                              title={`Color: ${c}`}
-                            />
-                          ))}
+                        {/* ACORDEÓN 1: 🎨 COLORES Y TEXTO (Oculto por defecto) */}
+                        <div className={`rounded-2xl border transition-all overflow-hidden ${
+                          mostrarColores 
+                            ? "border-pink-500/40 bg-pink-500/5 shadow-md shadow-pink-500/5" 
+                            : "border-white/10 bg-slate-900/40 hover:border-pink-500/30 hover:bg-slate-900/70"
+                        }`}>
+                          <button
+                            type="button"
+                            onClick={() => setMostrarColores(prev => !prev)}
+                            className="w-full p-3 flex items-center justify-between text-xs font-bold text-slate-200 transition-colors cursor-pointer"
+                          >
+                            <span className="flex items-center gap-2">
+                              <span className="material-symbols-outlined text-[16px] text-pink-400">palette</span>
+                              <span>Color de Góndola y Texto</span>
+                            </span>
+                            <div className="flex items-center gap-1.5 text-slate-400">
+                              <span
+                                className="w-3.5 h-3.5 rounded-full border border-white/30 shadow-sm"
+                                style={{ backgroundColor: elementoSeleccionado.color || "#3b82f6" }}
+                              />
+                              <span
+                                className="material-symbols-outlined text-[18px] transition-transform duration-200"
+                                style={{ transform: mostrarColores ? "rotate(180deg)" : "rotate(0deg)" }}
+                              >
+                                expand_more
+                              </span>
+                            </div>
+                          </button>
+
+                          {mostrarColores && (
+                            <div className="p-3 pt-0 border-t border-white/5 space-y-3 animate-fadeIn">
+                              <div>
+                                <div className="flex items-center justify-between mb-1.5 mt-2">
+                                  <label className={`text-[10px] font-bold ${t.textSecondary}`}>Paleta de color:</label>
+                                  {coloresRecientes.length > 0 && (
+                                    <span className="text-[10px] text-pink-400 font-semibold flex items-center gap-1">
+                                      <span className="material-symbols-outlined text-[12px]">colorize</span>
+                                      Recientes ({coloresRecientes.length}/3)
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    id="single-color-picker"
+                                    type="color"
+                                    value={elementoSeleccionado.color || "#3b82f6"}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      updateElemento("color", val);
+                                      agregarColorReciente(val);
+                                    }}
+                                    onBlur={(e) => agregarColorRecienteInmediato(e.target.value)}
+                                    className="w-8 h-8 rounded-lg cursor-pointer border border-white/20 bg-transparent p-0 transition-transform hover:scale-105"
+                                    title="Abrir selector de color o tintero"
+                                  />
+                                  {typeof window !== "undefined" && "EyeDropper" in window && (
+                                    <button
+                                      type="button"
+                                      onClick={() => activarCuentagotas(false)}
+                                      className="w-8 h-8 rounded-lg border border-pink-500/40 bg-pink-500/10 hover:bg-pink-500/25 text-pink-300 flex items-center justify-center transition-all hover:scale-105 shadow-sm"
+                                      title="Tomar color con tintero de la pantalla"
+                                    >
+                                      <span className="material-symbols-outlined text-[18px]">colorize</span>
+                                    </button>
+                                  )}
+                                  <div className="flex flex-wrap gap-1 items-center">
+                                    {["#3b82f6", "#a855f7", "#ef4444", "#eab308", "#22c55e", "#f97316", "#06b6d4"].map(c => (
+                                      <button
+                                        key={c}
+                                        type="button"
+                                        onClick={() => updateElemento("color", c)}
+                                        style={{ backgroundColor: c }}
+                                        className={`w-5 h-5 rounded-full border transition-transform ${
+                                          (elementoSeleccionado.color || "").toLowerCase() === c.toLowerCase()
+                                            ? "border-white scale-125 ring-2 ring-blue-500"
+                                            : "border-white/20 hover:scale-110"
+                                        }`}
+                                        title={`Color: ${c}`}
+                                      />
+                                    ))}
+                                  </div>
+                                </div>
+                              </div>
+
+                              {/* Color de Texto */}
+                              <div>
+                                <label className={`text-[10px] font-bold ${t.textSecondary} block mb-1.5`}>Color de letra:</label>
+                                <div className="grid grid-cols-2 gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => updateElemento("textColor", "#090d16")}
+                                    className={`py-1.5 px-2 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-bold transition-all ${
+                                      (elementoSeleccionado.textColor || "#090d16") === "#090d16"
+                                        ? "bg-slate-900 border-amber-400 text-white ring-2 ring-amber-400/30"
+                                        : "bg-slate-950/60 border-white/10 text-slate-400 hover:text-white"
+                                    }`}
+                                  >
+                                    <span className="w-3.5 h-3.5 rounded-full bg-black border border-white/40 shadow-inner"></span>
+                                    <span>Letra Negra</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => updateElemento("textColor", "#ffffff")}
+                                    className={`py-1.5 px-2 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-bold transition-all ${
+                                      elementoSeleccionado.textColor === "#ffffff"
+                                        ? "bg-slate-800 border-amber-400 text-white ring-2 ring-amber-400/30"
+                                        : "bg-slate-950/60 border-white/10 text-slate-400 hover:text-white"
+                                    }`}
+                                  >
+                                    <span className="w-3.5 h-3.5 rounded-full bg-white border border-black/20 shadow-sm"></span>
+                                    <span>Letra Blanca</span>
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* ACORDEÓN 2: 📏 DIMENSIONES MILIMÉTRICAS (Oculto por defecto) */}
+                        <div className={`rounded-2xl border transition-all overflow-hidden ${
+                          mostrarDimensiones 
+                            ? "border-amber-500/40 bg-amber-500/5 shadow-md shadow-amber-500/5" 
+                            : "border-white/10 bg-slate-900/40 hover:border-amber-500/30 hover:bg-slate-900/70"
+                        }`}>
+                          <button
+                            type="button"
+                            onClick={() => setMostrarDimensiones(prev => !prev)}
+                            className="w-full p-3 flex items-center justify-between text-xs font-bold text-slate-200 transition-colors cursor-pointer"
+                          >
+                            <span className="flex items-center gap-2">
+                              <span className="material-symbols-outlined text-[16px] text-amber-400">straighten</span>
+                              <span>Dimensiones Milimétricas</span>
+                            </span>
+                            <div className="flex items-center gap-1.5 text-slate-400">
+                              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-white/10 text-amber-300 font-bold border border-white/10">
+                                {elementoSeleccionado.w}×{elementoSeleccionado.h} mm
+                              </span>
+                              <span
+                                className="material-symbols-outlined text-[18px] transition-transform duration-200"
+                                style={{ transform: mostrarDimensiones ? "rotate(180deg)" : "rotate(0deg)" }}
+                              >
+                                expand_more
+                              </span>
+                            </div>
+                          </button>
+
+                          {mostrarDimensiones && (
+                            <div className="p-3 pt-0 border-t border-white/5 space-y-2.5 animate-fadeIn">
+                              <div className="grid grid-cols-2 gap-2 text-xs mt-2">
+                                <div>
+                                  <span className={`text-[10px] ${t.textSecondary}`}>X:</span>
+                                  <input
+                                    type="number"
+                                    disabled={elementoSeleccionado.bloqueado}
+                                    value={elementoSeleccionado.x}
+                                    onChange={(e) => updateElemento("x", parseInt(e.target.value) || 0)}
+                                    className={`w-full p-1.5 rounded-lg ${t.bgInput} border ${t.border} text-xs font-mono font-bold ${t.text} ${
+                                      elementoSeleccionado.bloqueado ? "opacity-60 cursor-not-allowed" : ""
+                                    }`}
+                                  />
+                                </div>
+                                <div>
+                                  <span className={`text-[10px] ${t.textSecondary}`}>Y:</span>
+                                  <input
+                                    type="number"
+                                    disabled={elementoSeleccionado.bloqueado}
+                                    value={elementoSeleccionado.y}
+                                    onChange={(e) => updateElemento("y", parseInt(e.target.value) || 0)}
+                                    className={`w-full p-1.5 rounded-lg ${t.bgInput} border ${t.border} text-xs font-mono font-bold ${t.text} ${
+                                      elementoSeleccionado.bloqueado ? "opacity-60 cursor-not-allowed" : ""
+                                    }`}
+                                  />
+                                </div>
+                                <div>
+                                  <span className={`text-[10px] ${t.textSecondary}`}>Ancho (W):</span>
+                                  <input
+                                    type="number"
+                                    disabled={elementoSeleccionado.bloqueado}
+                                    value={elementoSeleccionado.w}
+                                    onChange={(e) => updateElemento("w", Math.max(10, parseInt(e.target.value, 10) || 20))}
+                                    className={`w-full p-1.5 rounded-lg ${t.bgInput} border ${t.border} text-xs font-mono font-bold ${t.text} ${
+                                      elementoSeleccionado.bloqueado ? "opacity-60 cursor-not-allowed" : ""
+                                    }`}
+                                  />
+                                </div>
+                                <div>
+                                  <span className={`text-[10px] ${t.textSecondary}`}>Alto (H):</span>
+                                  <input
+                                    type="number"
+                                    disabled={elementoSeleccionado.bloqueado}
+                                    value={elementoSeleccionado.h}
+                                    onChange={(e) => updateElemento("h", Math.max(10, parseInt(e.target.value, 10) || 20))}
+                                    className={`w-full p-1.5 rounded-lg ${t.bgInput} border ${t.border} text-xs font-mono font-bold ${t.text} ${
+                                      elementoSeleccionado.bloqueado ? "opacity-60 cursor-not-allowed" : ""
+                                    }`}
+                                  />
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* ACORDEÓN 3: ⌨️ COMANDOS Y ATAJOS (Siempre Ocultos por defecto) */}
+                        <div className={`rounded-2xl border transition-all overflow-hidden ${
+                          mostrarComandos 
+                            ? "border-purple-500/40 bg-purple-500/5 shadow-md shadow-purple-500/5" 
+                            : "border-white/10 bg-slate-900/40 hover:border-purple-500/30 hover:bg-slate-900/70"
+                        }`}>
+                          <button
+                            type="button"
+                            onClick={() => setMostrarComandos(prev => !prev)}
+                            className="w-full p-3 flex items-center justify-between text-xs font-bold text-slate-200 transition-colors cursor-pointer"
+                          >
+                            <span className="flex items-center gap-2">
+                              <span className="material-symbols-outlined text-[16px] text-purple-400">keyboard</span>
+                              <span>Comandos y Atajos (Girar, Duplicar)</span>
+                            </span>
+                            <div className="flex items-center gap-1.5 text-slate-400">
+                              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-white/10 text-purple-300 font-bold border border-white/10">
+                                {elementoSeleccionado.rotacion || 0}°
+                              </span>
+                              <span
+                                className="material-symbols-outlined text-[18px] transition-transform duration-200"
+                                style={{ transform: mostrarComandos ? "rotate(180deg)" : "rotate(0deg)" }}
+                              >
+                                expand_more
+                              </span>
+                            </div>
+                          </button>
+
+                          {mostrarComandos && (
+                            <div className="p-3 pt-0 border-t border-white/5 space-y-3 animate-fadeIn">
+                              {/* Girar */}
+                              <div className="space-y-1.5 mt-2">
+                                <div className="flex items-center justify-between">
+                                  <label className="text-[10px] font-extrabold text-purple-300 uppercase tracking-wider flex items-center gap-1">
+                                    <span className="material-symbols-outlined text-[13px]">rotate_right</span>
+                                    <span>Girar / Ángulo</span>
+                                  </label>
+                                  <span className="text-[11px] font-mono font-bold text-purple-200">
+                                    {elementoSeleccionado.rotacion || 0}°
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    type="range"
+                                    min="0"
+                                    max="359"
+                                    disabled={elementoSeleccionado.bloqueado}
+                                    value={elementoSeleccionado.rotacion || 0}
+                                    onChange={(e) => updateElemento("rotacion", parseInt(e.target.value, 10) || 0)}
+                                    className="flex-1 accent-purple-500 cursor-pointer"
+                                  />
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    max="359"
+                                    disabled={elementoSeleccionado.bloqueado}
+                                    value={elementoSeleccionado.rotacion || 0}
+                                    onChange={(e) => {
+                                      const raw = parseInt(e.target.value, 10) || 0;
+                                      updateElemento("rotacion", ((raw % 360) + 360) % 360);
+                                    }}
+                                    className={`w-14 p-1 rounded-lg ${t.bgInput} border ${t.border} text-xs font-mono font-bold text-center ${t.text}`}
+                                  />
+                                </div>
+                                <div className="grid grid-cols-7 gap-1">
+                                  {[
+                                    { label: "-90°", delta: -90 },
+                                    { label: "-45°", delta: -45 },
+                                    { label: "-15°", delta: -15 },
+                                    { label: "0°", reset: true },
+                                    { label: "+15°", delta: 15 },
+                                    { label: "+45°", delta: 45 },
+                                    { label: "+90°", delta: 90 }
+                                  ].map((btn) => (
+                                    <button
+                                      key={btn.label}
+                                      type="button"
+                                      disabled={elementoSeleccionado.bloqueado}
+                                      onClick={() => {
+                                        const nextDeg = btn.reset
+                                          ? 0
+                                          : (((elementoSeleccionado.rotacion || 0) + btn.delta) % 360 + 360) % 360;
+                                        updateElemento("rotacion", nextDeg);
+                                      }}
+                                      className="py-1 rounded-lg text-[10px] font-bold border border-purple-500/30 bg-purple-500/10 hover:bg-purple-500/25 text-purple-200 disabled:opacity-40 transition-all cursor-pointer"
+                                    >
+                                      {btn.label}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+
+                              {/* Copiar y Pegar */}
+                              <div className="grid grid-cols-2 gap-1.5 pt-1">
+                                <button
+                                  onClick={copiarSeleccionado}
+                                  className="py-1.5 px-2 rounded-xl text-xs font-bold border border-blue-500/30 bg-blue-500/10 hover:bg-blue-500/20 text-blue-200 flex items-center justify-center gap-1.5 transition-all shadow-sm cursor-pointer"
+                                  title="Copiar elemento seleccionado (Ctrl+C)"
+                                >
+                                  <span className="material-symbols-outlined" style={{ fontSize: 16 }}>content_copy</span>
+                                  <span>Copiar (Ctrl+C)</span>
+                                </button>
+                                <button
+                                  onClick={pegarElemento}
+                                  disabled={!portapapeles}
+                                  className={`py-1.5 px-2 rounded-xl text-xs font-bold border transition-all flex items-center justify-center gap-1.5 shadow-sm ${
+                                    portapapeles
+                                      ? "border-purple-500/40 bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 cursor-pointer"
+                                      : "border-white/5 bg-white/5 opacity-40 cursor-not-allowed text-slate-400"
+                                  }`}
+                                >
+                                  <span className="material-symbols-outlined" style={{ fontSize: 16 }}>content_paste</span>
+                                  <span>Pegar (Ctrl+V)</span>
+                                </button>
+                              </div>
+
+                              {/* Duplicar Direccional */}
+                              <div className="pt-1 space-y-1">
+                                <span className={`text-[10px] font-bold ${t.textSecondary} uppercase tracking-wider block`}>
+                                  Duplicar en dirección:
+                                </span>
+                                <div className="grid grid-cols-2 gap-1.5">
+                                  <button
+                                    onClick={() => duplicarSeleccionado("arriba")}
+                                    className="py-1.5 px-2 rounded-xl text-xs font-bold border border-white/10 bg-white/5 hover:bg-white/10 text-white flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                                  >
+                                    <span className="material-symbols-outlined" style={{ fontSize: 16 }}>north</span>
+                                    <span>Arriba</span>
+                                  </button>
+                                  <button
+                                    onClick={() => duplicarSeleccionado("abajo")}
+                                    className="py-1.5 px-2 rounded-xl text-xs font-bold border border-white/10 bg-white/5 hover:bg-white/10 text-white flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                                  >
+                                    <span className="material-symbols-outlined" style={{ fontSize: 16 }}>south</span>
+                                    <span>Abajo</span>
+                                  </button>
+                                  <button
+                                    onClick={() => duplicarSeleccionado("izquierda")}
+                                    className="py-1.5 px-2 rounded-xl text-xs font-bold border border-white/10 bg-white/5 hover:bg-white/10 text-white flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                                  >
+                                    <span className="material-symbols-outlined" style={{ fontSize: 16 }}>west</span>
+                                    <span>Izquierda</span>
+                                  </button>
+                                  <button
+                                    onClick={() => duplicarSeleccionado("derecha")}
+                                    className="py-1.5 px-2 rounded-xl text-xs font-bold border border-white/10 bg-white/5 hover:bg-white/10 text-white flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                                  >
+                                    <span className="material-symbols-outlined" style={{ fontSize: 16 }}>east</span>
+                                    <span>Derecha</span>
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  ) : (
+                    /* ESTADO INICIAL CUANDO NO HAY GÓNDOLA SELECCIONADA EN PROPIEDADES */
+                    <div className="py-6 text-center space-y-3 animate-fadeIn">
+                      <div className="w-12 h-12 mx-auto rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400">
+                        <span className="material-symbols-outlined text-2xl">ads_click</span>
+                      </div>
+                      <div>
+                        <h4 className={`text-sm font-bold ${t.text}`}>Ninguna góndola seleccionada</h4>
+                        <p className={`text-xs ${t.textSecondary} mt-1 max-w-xs mx-auto`}>
+                          Toca cualquier módulo en el plano para ver y editar sus propiedades, o elígelo directamente aquí:
+                        </p>
+                      </div>
+
+                      <div className="text-left pt-2">
+                        <label className="text-[10px] font-bold text-slate-400 block mb-1">
+                          Elegir góndola del plano:
+                        </label>
+                        <div className="relative group">
+                          <span className="material-symbols-outlined text-[17px] text-amber-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none transition-colors group-hover:text-amber-300">
+                            storefront
+                          </span>
+                          <select
+                            value=""
+                            onChange={(e) => {
+                              const id = e.target.value;
+                              if (id) {
+                                setSeleccionIds([id]);
+                                const el = elementos.find(item => item.id === id);
+                                if (el) {
+                                  const contW = containerRef.current?.clientWidth || 900;
+                                  const contH = containerRef.current?.clientHeight || 650;
+                                  setPan({
+                                    x: contW / 2 - (el.x + el.w / 2) * zoom,
+                                    y: contH / 2 - (el.y + el.h / 2) * zoom
+                                  });
+                                }
+                              }
+                            }}
+                            className="w-full pl-9 pr-9 py-2.5 rounded-xl bg-slate-900/90 hover:bg-slate-800/90 border border-white/10 hover:border-amber-400/50 focus:border-amber-400 focus:ring-2 focus:ring-amber-500/20 text-xs font-bold text-slate-100 appearance-none transition-all shadow-inner cursor-pointer"
+                          >
+                            <option value="" className="bg-slate-900 text-slate-400">Seleccionar góndola del plano...</option>
+                            {elementos.filter(e => e.tipo !== "linea").map(el => (
+                              <option key={el.id} value={el.id} className="bg-slate-900 text-slate-100 py-1.5">
+                                {el.nombre || el.codigo || el.gondola || (el.pasillo ? `Pasillo ${el.pasillo} ${el.lado || ""}` : "Góndola")} ({el.seccion || "General"})
+                              </option>
+                            ))}
+                          </select>
+                          <span className="material-symbols-outlined text-[18px] text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none transition-transform group-hover:text-white">
+                            unfold_more
+                          </span>
                         </div>
                       </div>
 
-                      {/* Fila de Colores Recientes del Tintero (máx 3) */}
-                      <div className="mt-2.5 pt-2 border-t border-white/10">
-                        <div className="flex items-center justify-between mb-1.5">
-                          <span className="text-[10px] font-bold text-slate-300 flex items-center gap-1">
-                            <span className="material-symbols-outlined text-[13px] text-pink-400">colorize</span>
-                            <span>Recientes del Tintero (máx 3):</span>
-                          </span>
-                          {coloresRecientes.length > 0 && (
+                      <div className="p-3 rounded-2xl bg-white/5 border border-white/5 text-left text-[11px] text-slate-300 space-y-1.5 mt-2">
+                        <p className="font-bold text-amber-300 flex items-center gap-1">
+                          <span className="material-symbols-outlined text-[15px]">layers</span>
+                          <span>Selección Múltiple:</span>
+                        </p>
+                        <p>• Mantén <strong>Shift + Clic</strong> en varios módulos para sumarlos a la selección.</p>
+                        <p>• Presiona <strong>Ctrl + A</strong> para seleccionar todos los módulos.</p>
+                      </div>
+                    </div>
+                  )
+                ) : tabInspector === "categorizar" ? (
+                  /* PESTAÑA 2: CATEGORIZAR */
+                  elementoSeleccionado ? (
+                    <div className="space-y-3 animate-fadeIn">
+                      <div className="p-3.5 rounded-2xl border border-amber-500/30 bg-amber-500/5 space-y-3">
+                        {/* Selector Modo Pasillo vs Góndola */}
+                        <div className="space-y-2 pb-2.5 border-b border-white/10">
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-[10px] font-black uppercase tracking-wider text-amber-300 flex items-center gap-1.5 shrink-0">
+                              <span className="material-symbols-outlined text-[15px]">location_on</span>
+                              <span>Categorizar por:</span>
+                            </span>
+                            {elementoSeleccionado.seccion && (
+                              <span className="text-[9px] font-bold text-amber-300/90 bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 rounded-full truncate max-w-[130px]">
+                                {elementoSeleccionado.seccion}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-1 bg-slate-950/90 p-1 rounded-xl border border-white/10 w-full">
+                            <button
+                              type="button"
+                              onClick={() => setTipoUbicacionTab("pasillo")}
+                              className={`py-1.5 px-1 rounded-lg text-[11px] font-extrabold transition-all flex items-center justify-center gap-1 cursor-pointer ${
+                                tipoUbicacionActual === "pasillo"
+                                  ? "bg-amber-500 text-slate-950 shadow-md font-black"
+                                  : "text-slate-400 hover:text-white"
+                              }`}
+                            >
+                              <span>🚪</span>
+                              <span>Por Pasillo</span>
+                            </button>
                             <button
                               type="button"
                               onClick={() => {
-                                setColoresRecientes([]);
-                                localStorage.removeItem("mapa_colores_recientes");
+                                setTipoUbicacionTab("gondola");
+                                if (!elementoSeleccionado.gondola) {
+                                  const defaultNom = `Góndola ${seccionActivaElemento || "Sector"} ${siguienteNumeroGondola}`;
+                                  updateGondolaAsignada(defaultNom);
+                                }
                               }}
-                              className="text-[9px] text-slate-500 hover:text-red-400 transition-colors"
-                              title="Limpiar historial de tintero"
+                              className={`py-1.5 px-1 rounded-lg text-[11px] font-extrabold transition-all flex items-center justify-center gap-1 cursor-pointer ${
+                                tipoUbicacionActual === "gondola"
+                                  ? "bg-amber-500 text-slate-950 shadow-md font-black"
+                                  : "text-slate-400 hover:text-white"
+                              }`}
                             >
-                              Limpiar
+                              <span>🛒</span>
+                              <span>Por Góndola</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* CONTENIDO MODO GÓNDOLA */}
+                        {tipoUbicacionActual === "gondola" ? (
+                          <div className="space-y-2.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const nomAuto = `Góndola ${seccionActivaElemento || "Sector"} ${siguienteNumeroGondola}`;
+                                crearYAplicarGondola(nomAuto);
+                              }}
+                              className="w-full py-2 px-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-dashed border-amber-500/40 text-xs font-bold transition-all flex items-center justify-center gap-1.5 active:scale-98 shadow-sm cursor-pointer"
+                            >
+                              <span className="material-symbols-outlined text-[16px] text-amber-400 shrink-0">add_circle</span>
+                              <span className="truncate">
+                                Crear <strong>"Góndola {seccionActivaElemento || "Sector"} {siguienteNumeroGondola}"</strong>
+                              </span>
+                            </button>
+
+                            <div>
+                              <label className="text-[10px] text-slate-400 block mb-1">Nombre personalizado:</label>
+                              <div className="flex items-center gap-1.5 w-full">
+                                <input
+                                  type="text"
+                                  value={elementoSeleccionado.gondola || inputNuevaGondola}
+                                  onChange={(e) => {
+                                    setInputNuevaGondola(e.target.value);
+                                    updateGondolaAsignada(e.target.value);
+                                  }}
+                                  placeholder={`Ej: Góndola ${seccionActivaElemento || "Carnicería"} 1`}
+                                  className={`flex-1 min-w-0 p-2 rounded-xl ${t.bgInput} border border-amber-500/30 text-xs font-bold text-amber-300 focus:border-amber-400 focus:outline-none`}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const val = (elementoSeleccionado.gondola || inputNuevaGondola).trim();
+                                    if (val) crearYAplicarGondola(val);
+                                  }}
+                                  disabled={!(elementoSeleccionado.gondola || inputNuevaGondola).trim()}
+                                  className="px-3 py-2 bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 font-bold rounded-xl text-xs shrink-0 whitespace-nowrap shadow-sm cursor-pointer"
+                                >
+                                  Guardar
+                                </button>
+                              </div>
+                            </div>
+
+                            {gondolasDeSeccion.length > 0 && (
+                              <div>
+                                <span className="text-[10px] text-slate-400 block mb-1">
+                                  Góndolas registradas ({gondolasDeSeccion.length}):
+                                </span>
+                                <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto pr-0.5">
+                                  {gondolasDeSeccion.map(g => {
+                                    const activo = normalizeText(elementoSeleccionado.gondola || elementoSeleccionado.codigo || "") === normalizeText(g.nombre);
+                                    return (
+                                      <div
+                                        key={g.id || g.nombre}
+                                        className={`inline-flex items-center rounded-xl text-[10px] font-bold border transition-all max-w-full ${
+                                          activo
+                                            ? "bg-amber-500 text-slate-950 border-amber-400 shadow-md font-black"
+                                            : "bg-white/5 border-white/10 text-slate-300 hover:border-amber-500/40 hover:text-white"
+                                        }`}
+                                      >
+                                        <button
+                                          type="button"
+                                          onClick={() => updateGondolaAsignada(g.nombre)}
+                                          className="px-2 py-1 flex items-center gap-1 cursor-pointer truncate"
+                                        >
+                                          {activo && <span className="font-black">✓</span>}
+                                          <span className="truncate">{g.nombre}</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            eliminarGondolaOPasillo(g);
+                                          }}
+                                          className={`px-1.5 py-1 text-[11px] rounded-r-xl transition-colors hover:bg-red-500/20 hover:text-red-400 shrink-0 ${
+                                            activo ? "text-slate-950/70" : "text-slate-400"
+                                          }`}
+                                          title={`Eliminar "${g.nombre}"`}
+                                        >
+                                          ✕
+                                        </button>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+
+                            <div className="pt-2 border-t border-white/5 flex items-center justify-between text-[11px] gap-2">
+                              <span className="text-slate-400 font-medium shrink-0">Ubicación asignada:</span>
+                              <span className="font-bold text-emerald-400 truncate text-right">
+                                {elementoSeleccionado.gondola || elementoSeleccionado.codigo || "Sin góndola asignada"}
+                              </span>
+                            </div>
+                          </div>
+                        ) : (
+                          /* CONTENIDO MODO PASILLO */
+                          <div className="space-y-2.5">
+                            <div>
+                              <label className="text-[10px] text-slate-400 block mb-1">Código de pasillo:</label>
+                              <div className="flex items-center gap-1.5 w-full">
+                                <input
+                                  type="text"
+                                  value={elementoSeleccionado.pasillo || ""}
+                                  onChange={(e) => updatePasilloYLado(e.target.value, elementoSeleccionado.lado)}
+                                  placeholder="Ej: 9-D, 11-D, 13-A..."
+                                  className={`flex-1 min-w-0 p-2 rounded-xl ${t.bgInput} border border-amber-500/30 text-xs font-bold text-amber-300 focus:border-amber-400 focus:outline-none`}
+                                />
+                                {elementoSeleccionado.pasillo && (
+                                  <button
+                                    type="button"
+                                    onClick={() => crearYAplicarPasillo(elementoSeleccionado.pasillo)}
+                                    className="px-3 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded-xl text-xs shrink-0 whitespace-nowrap shadow-sm cursor-pointer"
+                                  >
+                                    Guardar
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            <div>
+                              <label className={`text-[10px] font-bold ${t.textSecondary} block mb-1`}>
+                                Lado del Pasillo:
+                              </label>
+                              <div className="grid grid-cols-3 gap-1 w-full">
+                                {[
+                                  { id: "Izquierdo", label: "⬅️ Izq" },
+                                  { id: "Derecho", label: "➡️ Der" },
+                                  { id: "Único", label: "🔘 Único" }
+                                ].map(ladoOpt => {
+                                  const activo = (elementoSeleccionado.lado || "Único") === ladoOpt.id;
+                                  return (
+                                    <button
+                                      key={ladoOpt.id}
+                                      type="button"
+                                      onClick={() => updatePasilloYLado(elementoSeleccionado.pasillo, ladoOpt.id)}
+                                      className={`py-1.5 px-0.5 rounded-xl text-[11px] font-bold border text-center transition-all cursor-pointer ${
+                                        activo
+                                          ? "bg-amber-500 text-slate-950 border-amber-400 shadow-md font-extrabold"
+                                          : `${t.bgInput} ${t.textSecondary} ${t.border} hover:text-white`
+                                      }`}
+                                    >
+                                      {ladoOpt.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            {(pasillosDeSeccion.length > 0 || pasillosDetectadosEnMapa.length > 0) && (
+                              <div>
+                                <span className="text-[10px] text-slate-400 block mb-1">Pasillos disponibles en esta sección:</span>
+                                <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto pr-0.5">
+                                  {(pasillosDeSeccion.length > 0 ? pasillosDeSeccion : pasillosDetectadosEnMapa.map(p => ({ id: p, nombre: p }))).map(pItem => {
+                                    const pNom = pItem.nombre || pItem;
+                                    const pCod = formatearCodigoPasillo(extraerCodigoPasillo(pNom) || pNom);
+                                    const activo = (elementoSeleccionado.pasillo || "").trim().toUpperCase() === pCod.toUpperCase();
+                                    return (
+                                      <div
+                                        key={pItem.id || pNom}
+                                        className={`inline-flex items-center rounded-lg text-[10px] font-bold border transition-all ${
+                                          activo
+                                            ? "bg-amber-500 text-slate-950 border-amber-400 font-extrabold shadow-sm scale-105"
+                                            : "bg-white/5 border-white/10 text-slate-300 hover:border-amber-500/40 hover:text-white"
+                                        }`}
+                                      >
+                                        <button
+                                          type="button"
+                                          onClick={() => updatePasilloYLado(pCod, elementoSeleccionado.lado)}
+                                          className="px-2 py-0.5 cursor-pointer"
+                                        >
+                                          {pNom}
+                                        </button>
+                                        {pItem.firestoreId && (
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              eliminarGondolaOPasillo(pItem);
+                                            }}
+                                            className="px-1 py-0.5 text-slate-400 hover:text-red-400 cursor-pointer"
+                                            title={`Eliminar pasillo "${pNom}"`}
+                                          >
+                                            ✕
+                                          </button>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+
+                            <div className="pt-2 border-t border-white/5 flex items-center justify-between text-[11px] gap-2">
+                              <span className="text-slate-400 font-medium shrink-0">Ubicación asignada:</span>
+                              <span className="font-bold text-emerald-400 truncate text-right">
+                                {elementoSeleccionado.pasillo 
+                                  ? `Pasillo ${elementoSeleccionado.pasillo} ${elementoSeleccionado.lado && elementoSeleccionado.lado !== "Único" ? elementoSeleccionado.lado : ""}`.trim()
+                                  : "Sin pasillo asignado"}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Botón para saltar a Asignar Productos */}
+                      {ubicacionElementoSeleccionado && (
+                        <button
+                          type="button"
+                          onClick={() => setTabInspector("productos")}
+                          className="w-full py-2.5 px-3 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-black flex items-center justify-center gap-2 transition-all shadow-md cursor-pointer"
+                        >
+                          <span className="material-symbols-outlined text-[16px]">inventory_2</span>
+                          <span>Asignar Productos a {ubicacionElementoSeleccionado} ({productosEnGondolaActual.length}) →</span>
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    /* EXPLORADOR DE CATEGORIZACIÓN (CUANDO NO HAY NINGUNA GÓNDOLA SELECCIONADA) */
+                    <div className="space-y-3 animate-fadeIn">
+                      <div className="p-3.5 rounded-2xl border border-amber-500/30 bg-amber-500/5 space-y-3">
+                        <div className="flex items-center justify-between pb-2 border-b border-white/10">
+                          <span className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                            <span className="material-symbols-outlined text-[16px]">location_on</span>
+                            <span>Explorador de Categorización</span>
+                          </span>
+                          <span className="text-[10px] text-slate-400">Por Sección</span>
+                        </div>
+
+                        {/* Selector de Sección */}
+                        <div>
+                          <label className="text-[10px] font-bold text-slate-400 block mb-1">
+                            Elige una sección para revisar sus góndolas y pasillos:
+                          </label>
+                          <div className="relative group">
+                            <span className="material-symbols-outlined text-[17px] text-emerald-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none transition-colors group-hover:text-emerald-300">
+                              tune
+                            </span>
+                            <select
+                              value={seccionFiltroCategorizar}
+                              onChange={(e) => setSeccionFiltroCategorizar(e.target.value)}
+                              className="w-full pl-9 pr-9 py-2.5 rounded-xl bg-slate-900/90 hover:bg-slate-800/90 border border-emerald-500/30 hover:border-emerald-400/60 focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20 text-xs font-bold text-emerald-100 appearance-none transition-all shadow-inner cursor-pointer"
+                            >
+                              {seccionesDisponibles.map(sec => (
+                                <option key={sec} value={sec} className="bg-slate-900 text-slate-100 py-1.5">{sec}</option>
+                              ))}
+                            </select>
+                            <span className="material-symbols-outlined text-[18px] text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none transition-transform group-hover:text-white">
+                              unfold_more
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Lista de góndolas en esta sección */}
+                        <div>
+                          <span className="text-[10px] text-slate-400 block mb-1 font-semibold">
+                            Góndolas en {seccionFiltroCategorizar} ({gondolasDeSeccionFiltro.length}):
+                          </span>
+                          {gondolasDeSeccionFiltro.length > 0 ? (
+                            <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto pr-0.5">
+                              {gondolasDeSeccionFiltro.map(g => (
+                                <button
+                                  key={g.id || g.nombre}
+                                  type="button"
+                                  onClick={() => {
+                                    const matchEl = elementos.find(el => el.gondola === g.nombre || el.codigo === g.nombre);
+                                    if (matchEl) {
+                                      setSeleccionIds([matchEl.id]);
+                                      const contW = containerRef.current?.clientWidth || 900;
+                                      const contH = containerRef.current?.clientHeight || 650;
+                                      setPan({
+                                        x: contW / 2 - (matchEl.x + matchEl.w / 2) * zoom,
+                                        y: contH / 2 - (matchEl.y + matchEl.h / 2) * zoom
+                                      });
+                                    }
+                                  }}
+                                  className="px-2.5 py-1 rounded-xl text-[10px] font-bold bg-white/5 border border-white/10 text-slate-300 hover:border-amber-400 hover:text-white transition-all cursor-pointer flex items-center gap-1"
+                                >
+                                  <span>🛒</span>
+                                  <span>{g.nombre}</span>
+                                </button>
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="text-[11px] text-slate-500 italic">No hay góndolas registradas en {seccionFiltroCategorizar}.</p>
+                          )}
+                        </div>
+
+                        {/* Lista de pasillos en esta sección */}
+                        <div>
+                          <span className="text-[10px] text-slate-400 block mb-1 font-semibold">
+                            Pasillos en {seccionFiltroCategorizar} ({pasillosDeSeccionFiltro.length}):
+                          </span>
+                          {pasillosDeSeccionFiltro.length > 0 ? (
+                            <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto pr-0.5">
+                              {pasillosDeSeccionFiltro.map(p => (
+                                <button
+                                  key={p.id || p.nombre}
+                                  type="button"
+                                  onClick={() => {
+                                    const cod = extraerCodigoPasillo(p.nombre) || p.nombre;
+                                    const matchEl = elementos.find(el => (el.pasillo || "").toUpperCase() === cod.toUpperCase());
+                                    if (matchEl) {
+                                      setSeleccionIds([matchEl.id]);
+                                      const contW = containerRef.current?.clientWidth || 900;
+                                      const contH = containerRef.current?.clientHeight || 650;
+                                      setPan({
+                                        x: contW / 2 - (matchEl.x + matchEl.w / 2) * zoom,
+                                        y: contH / 2 - (matchEl.y + matchEl.h / 2) * zoom
+                                      });
+                                    }
+                                  }}
+                                  className="px-2.5 py-1 rounded-xl text-[10px] font-bold bg-white/5 border border-white/10 text-slate-300 hover:border-amber-400 hover:text-white transition-all cursor-pointer flex items-center gap-1"
+                                >
+                                  <span>🚪</span>
+                                  <span>{p.nombre}</span>
+                                </button>
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="text-[11px] text-slate-500 italic">No hay pasillos registrados en {seccionFiltroCategorizar}.</p>
+                          )}
+                        </div>
+
+                        <div className="p-2.5 rounded-xl bg-purple-500/10 border border-purple-500/20 text-xs text-purple-200">
+                          💡 <strong>Tip:</strong> Toca cualquier góndola en el plano para editarla y asignarle su pasillo o numeración.
+                        </div>
+                      </div>
+                    </div>
+                  )
+                ) : (
+                  /* PESTAÑA 3: ASIGNAR PRODUCTOS */
+                  elementoSeleccionado ? (
+                    <div className="space-y-3 animate-fadeIn">
+                      {/* Cabecera de la Góndola */}
+                      <div className="p-3 rounded-2xl border border-purple-500/30 bg-purple-500/10 space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] font-black uppercase tracking-wider text-purple-300 flex items-center gap-1">
+                            <span className="material-symbols-outlined text-[15px]">storefront</span>
+                            <span>Góndola Seleccionada:</span>
+                          </span>
+                          {seccionActivaElemento && (
+                            <span className="text-[9px] font-extrabold px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-200 border border-purple-500/30">
+                              {seccionActivaElemento}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-sm font-black text-white truncate">
+                          {ubicacionElementoSeleccionado || elementoSeleccionado.nombre || "Sin ubicación asignada"}
+                        </div>
+                        {elementoSeleccionado.nombre && elementoSeleccionado.nombre !== ubicacionElementoSeleccionado && (
+                          <div className="text-[10px] text-slate-400 truncate">
+                            Etiqueta en mapa: <em>"{elementoSeleccionado.nombre}"</em>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Alerta si la góndola no tiene ubicación todavía */}
+                      {!ubicacionElementoSeleccionado ? (
+                        <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-center space-y-2">
+                          <span className="material-symbols-outlined text-amber-400 text-2xl">warning</span>
+                          <p className="text-xs text-amber-200 font-semibold">
+                            Primero debes categorizar esta góndola (asignarle un Pasillo o Nombre de Góndola) para poder colocarle productos.
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => setTabInspector("categorizar")}
+                            className="px-4 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs transition-colors cursor-pointer"
+                          >
+                            Ir a Categorizar
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          {/* 1. Lista de Productos Actualmente Asignados */}
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-extrabold text-slate-200 flex items-center gap-1.5">
+                                <span className="material-symbols-outlined text-emerald-400 text-[16px]">check_circle</span>
+                                <span>En esta góndola ({productosEnGondolaActual.length})</span>
+                              </span>
+                            </div>
+
+                            {productosEnGondolaActual.length === 0 ? (
+                              <div className="p-3 rounded-xl border border-dashed border-white/10 bg-white/5 text-center text-xs text-slate-400">
+                                Esta góndola aún no tiene productos.
+                                <p className="text-[11px] text-purple-300 mt-1">Busca y añade productos abajo 👇</p>
+                              </div>
+                            ) : (
+                              <div className="max-h-40 overflow-y-auto space-y-1.5 pr-1 divide-y divide-white/5">
+                                {productosEnGondolaActual.map(prod => (
+                                  <div
+                                    key={prod.id}
+                                    className="p-2 rounded-xl bg-slate-950/60 border border-white/5 flex items-center justify-between gap-2 text-xs hover:border-purple-500/30 transition-colors"
+                                  >
+                                    <div className="flex items-center gap-2 min-w-0">
+                                      {prod.imagen ? (
+                                        <img src={prod.imagen} alt="" className="w-8 h-8 rounded-lg object-cover shrink-0 border border-white/10" />
+                                      ) : (
+                                        <div className="w-8 h-8 rounded-lg bg-white/5 border border-white/10 flex items-center justify-center shrink-0 text-slate-400">
+                                          <span className="material-symbols-outlined text-[16px]">shopping_bag</span>
+                                        </div>
+                                      )}
+                                      <div className="min-w-0">
+                                        <div className="font-bold text-white truncate text-[11px] leading-tight">
+                                          {prod.nombre}
+                                        </div>
+                                        <div className="text-[10px] text-slate-400 truncate">
+                                          {prod.marca ? `${prod.marca} · ` : ""}{prod.sku || prod.ean || ""}
+                                        </div>
+                                      </div>
+                                    </div>
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      {onVerProducto && (
+                                        <button
+                                          type="button"
+                                          onClick={() => onVerProducto(prod)}
+                                          className="p-1 rounded-lg text-blue-400 hover:bg-blue-400/10 transition-colors cursor-pointer"
+                                          title="Editar producto"
+                                        >
+                                          <span className="material-symbols-outlined text-[15px]">edit</span>
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDesvincularProductoDeGondola(prod)}
+                                        className="p-1 rounded-lg text-red-400 hover:bg-red-400/10 transition-colors cursor-pointer"
+                                        title="Desvincular de esta góndola"
+                                      >
+                                        <span className="material-symbols-outlined text-[15px]">close</span>
+                                      </button>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* 2. Buscador y Filtro para Asignar Productos */}
+                          <div className="pt-2 border-t border-white/10 space-y-2">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-bold text-slate-300">Añadir producto a la góndola:</span>
+                              {seccionActivaElemento && (
+                                <button
+                                  type="button"
+                                  onClick={() => setSoloSeccionActual(prev => !prev)}
+                                  className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border transition-colors cursor-pointer ${
+                                    soloSeccionActual
+                                      ? "bg-purple-600/30 text-purple-200 border-purple-500/40"
+                                      : "bg-white/5 text-slate-400 border-white/10 hover:text-white"
+                                  }`}
+                                >
+                                  {soloSeccionActual ? `✓ Solo ${seccionActivaElemento}` : "Todas las secciones"}
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="relative">
+                              <span className="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 text-[16px] pointer-events-none">
+                                search
+                              </span>
+                              <input
+                                type="text"
+                                value={busquedaProductoGondola}
+                                onChange={(e) => setBusquedaProductoGondola(e.target.value)}
+                                placeholder={`Buscar en ${soloSeccionActual && seccionActivaElemento ? seccionActivaElemento : 'catálogo'} (ej: confort, arroz)...`}
+                                className={`w-full py-2 pl-8 pr-3 rounded-xl ${t.bgInput} border ${t.border} text-xs font-semibold ${t.text} focus:outline-none focus:border-purple-500 transition-colors`}
+                              />
+                              {busquedaProductoGondola && (
+                                <button
+                                  type="button"
+                                  onClick={() => setBusquedaProductoGondola("")}
+                                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white text-xs cursor-pointer"
+                                >
+                                  ✕
+                                </button>
+                              )}
+                            </div>
+
+                            {/* Lista de Resultados Candidatos */}
+                            <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
+                              {productosCandidatosGondola.map(prod => {
+                                const yaEnEsta = productosEnGondolaActual.some(p => p.id === prod.id);
+                                const tieneOtraUbicacion = prod.ubicacion && !yaEnEsta;
+
+                                return (
+                                  <div
+                                    key={prod.id}
+                                    className={`p-2 rounded-xl border transition-all flex items-center justify-between gap-2 text-xs ${
+                                      yaEnEsta
+                                        ? "bg-emerald-500/10 border-emerald-500/30 opacity-70"
+                                        : "bg-slate-900/60 border-white/5 hover:border-purple-500/40 hover:bg-slate-900"
+                                    }`}
+                                  >
+                                    <div className="min-w-0 flex items-center gap-2">
+                                      {prod.imagen ? (
+                                        <img src={prod.imagen} alt="" className="w-7 h-7 rounded-lg object-cover shrink-0 border border-white/10" />
+                                      ) : (
+                                        <div className="w-7 h-7 rounded-lg bg-white/5 border border-white/10 flex items-center justify-center shrink-0 text-slate-400">
+                                          <span className="material-symbols-outlined text-[14px]">shopping_bag</span>
+                                        </div>
+                                      )}
+                                      <div className="min-w-0">
+                                        <div className="font-bold text-white truncate text-[11px] leading-tight">
+                                          {prod.nombre}
+                                        </div>
+                                        <div className="text-[10px] text-slate-400 truncate flex items-center gap-1.5">
+                                          <span>{prod.sku || prod.ean || "Sin código"}</span>
+                                          {tieneOtraUbicacion && (
+                                            <span className="text-amber-400 truncate font-semibold">
+                                              (En {prod.ubicacion})
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+                                    </div>
+
+                                    <div className="shrink-0">
+                                      {yaEnEsta ? (
+                                        <span className="text-[10px] font-black text-emerald-400 px-2 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30">
+                                          ✓ En góndola
+                                        </span>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleAsignarProductoAGondola(prod)}
+                                          className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[10px] font-bold flex items-center gap-1 transition-all shadow-sm active:scale-95 cursor-pointer"
+                                        >
+                                          <span className="material-symbols-outlined text-[13px]">add</span>
+                                          <span>{tieneOtraUbicacion ? "Mover aquí" : "Asignar"}</span>
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+
+                              {productosCandidatosGondola.length === 0 && (
+                                <div className="p-3 text-center text-xs text-slate-500 italic">
+                                  No se encontraron productos con ese filtro.
+                                </div>
+                              )}
+                            </div>
+
+                            {/* 3. Botón para Crear Nuevo Producto Aquí */}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (onCrearProductoConUbicacion) {
+                                  onCrearProductoConUbicacion(ubicacionElementoSeleccionado, seccionActivaElemento);
+                                } else {
+                                  toast("Abre el formulario de productos para crearlo en esta ubicación");
+                                }
+                              }}
+                              className="w-full py-2 px-3 rounded-xl border border-dashed border-emerald-500/50 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 text-xs font-bold flex items-center justify-center gap-1.5 transition-all shadow-sm cursor-pointer mt-2"
+                            >
+                              <span className="material-symbols-outlined text-[16px]">add_circle</span>
+                              <span>+ Crear Nuevo Producto en esta góndola</span>
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  ) : (
+                    /* EXPLORADOR DE PRODUCTOS (CUANDO NO HAY GÓNDOLA SELECCIONADA) */
+                    <div className="space-y-3 animate-fadeIn">
+                      <div className="p-3.5 rounded-2xl border border-purple-500/30 bg-purple-500/10 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-bold text-purple-300 flex items-center gap-1.5">
+                            <span className="material-symbols-outlined text-[16px]">inventory_2</span>
+                            <span>Inventario del Supermercado</span>
+                          </span>
+                          <span className="text-[10px] text-slate-400 font-semibold">{productos.length} productos</span>
+                        </div>
+                        <p className="text-xs text-slate-300">
+                          Busca cualquier producto para ver su ubicación en el plano, o elige una góndola para asignarle productos:
+                        </p>
+
+                        <div>
+                          <label className="text-[10px] font-bold text-slate-400 block mb-1">
+                            Góndola activa para asignar:
+                          </label>
+                          <div className="relative group">
+                            <span className="material-symbols-outlined text-[17px] text-purple-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none transition-colors group-hover:text-purple-300">
+                              shelves
+                            </span>
+                            <select
+                              value=""
+                              onChange={(e) => {
+                                const id = e.target.value;
+                                if (id) {
+                                  setSeleccionIds([id]);
+                                  const el = elementos.find(item => item.id === id);
+                                  if (el) {
+                                    const contW = containerRef.current?.clientWidth || 900;
+                                    const contH = containerRef.current?.clientHeight || 650;
+                                    setPan({
+                                      x: contW / 2 - (el.x + el.w / 2) * zoom,
+                                      y: contH / 2 - (el.y + el.h / 2) * zoom
+                                    });
+                                  }
+                                }
+                              }}
+                              className="w-full pl-9 pr-9 py-2.5 rounded-xl bg-slate-900/90 hover:bg-slate-800/90 border border-purple-500/30 hover:border-purple-400/60 focus:border-purple-400 focus:ring-2 focus:ring-purple-500/20 text-xs font-bold text-purple-100 appearance-none transition-all shadow-inner cursor-pointer"
+                            >
+                              <option value="" className="bg-slate-900 text-slate-400">Toca una góndola en el plano o elígela aquí...</option>
+                              {elementos.filter(e => e.tipo !== "linea").map(el => (
+                                <option key={el.id} value={el.id} className="bg-slate-900 text-slate-100 py-1.5">
+                                  {el.nombre || el.codigo || el.gondola || (el.pasillo ? `Pasillo ${el.pasillo} ${el.lado || ""}` : "Góndola")} ({el.seccion || "General"})
+                                </option>
+                              ))}
+                            </select>
+                            <span className="material-symbols-outlined text-[18px] text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none transition-transform group-hover:text-white">
+                              unfold_more
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Buscador de productos */}
+                      <div className="space-y-2">
+                        <div className="relative">
+                          <span className="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 text-[16px] pointer-events-none">
+                            search
+                          </span>
+                          <input
+                            type="text"
+                            value={busquedaProductoGondola}
+                            onChange={(e) => setBusquedaProductoGondola(e.target.value)}
+                            placeholder="Buscar producto (ej: arroz, vino, confort, 779...)..."
+                            className={`w-full py-2 pl-8 pr-3 rounded-xl ${t.bgInput} border ${t.border} text-xs font-semibold ${t.text} focus:outline-none focus:border-purple-500 transition-colors`}
+                          />
+                          {busquedaProductoGondola && (
+                            <button
+                              type="button"
+                              onClick={() => setBusquedaProductoGondola("")}
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white text-xs cursor-pointer"
+                            >
+                              ✕
                             </button>
                           )}
                         </div>
-                        <div className="flex items-center gap-2">
-                          {[0, 1, 2].map((slotIdx) => {
-                            const recColor = coloresRecientes[slotIdx];
-                            if (recColor) {
-                              const isSelected = (elementoSeleccionado.color || "").toLowerCase() === recColor.toLowerCase();
-                              return (
-                                <button
-                                  key={`rec_${recColor}_${slotIdx}`}
-                                  type="button"
-                                  onClick={() => updateElemento("color", recColor)}
-                                  style={{ backgroundColor: recColor }}
-                                  className={`w-7 h-7 rounded-lg border flex items-center justify-center transition-all shadow-sm ${
-                                    isSelected
-                                      ? "border-white ring-2 ring-pink-500 scale-110"
-                                      : "border-white/30 hover:scale-105"
-                                  }`}
-                                  title={`Usar color reciente: ${recColor}`}
-                                >
-                                  {isSelected && (
-                                    <span className="w-1.5 h-1.5 rounded-full bg-white shadow-sm" />
-                                  )}
-                                </button>
-                              );
-                            }
-                            return (
-                              <div
-                                key={`slot_${slotIdx}`}
-                                className="w-7 h-7 rounded-lg border border-dashed border-white/20 bg-white/5 flex items-center justify-center text-[10px] text-slate-500 font-mono"
-                                title="Espacio disponible para color del tintero"
-                              >
-                                {slotIdx + 1}
+
+                        {/* Resultados de Productos */}
+                        <div className="max-h-60 overflow-y-auto space-y-1.5 pr-1 divide-y divide-white/5">
+                          {productosCandidatosGondola.map(prod => (
+                            <div
+                              key={prod.id}
+                              className="p-2 rounded-xl bg-slate-900/60 border border-white/5 flex items-center justify-between gap-2 text-xs hover:border-purple-500/40 transition-colors"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                {prod.imagen ? (
+                                  <img src={prod.imagen} alt="" className="w-8 h-8 rounded-lg object-cover shrink-0 border border-white/10" />
+                                ) : (
+                                  <div className="w-8 h-8 rounded-lg bg-white/5 border border-white/10 flex items-center justify-center shrink-0 text-slate-400">
+                                    <span className="material-symbols-outlined text-[16px]">shopping_bag</span>
+                                  </div>
+                                )}
+                                <div className="min-w-0">
+                                  <div className="font-bold text-white truncate text-[11px] leading-tight">
+                                    {prod.nombre}
+                                  </div>
+                                  <div className="text-[10px] text-slate-400 truncate">
+                                    {prod.categoria || "General"} &bull; {prod.ubicacion ? (
+                                      <span className="text-emerald-400 font-bold">{prod.ubicacion}</span>
+                                    ) : (
+                                      <span className="text-amber-400">Sin ubicación</span>
+                                    )}
+                                  </div>
+                                </div>
                               </div>
-                            );
-                          })}
+
+                              <div className="flex items-center gap-1 shrink-0">
+                                {prod.ubicacion && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const target = buscarGondolaPorUbicacion(prod.ubicacion, prod.categoria);
+                                      if (target) {
+                                        setSeleccionIds([target.id]);
+                                        const contW = containerRef.current?.clientWidth || 900;
+                                        const contH = containerRef.current?.clientHeight || 650;
+                                        setPan({
+                                          x: contW / 2 - (target.x + target.w / 2) * zoom,
+                                          y: contH / 2 - (target.y + target.h / 2) * zoom
+                                        });
+                                        toast.success(`Ubicado en ${target.nombre || target.codigo || target.pasillo}`);
+                                      } else {
+                                        toast(`Góndola para "${prod.ubicacion}" no encontrada en el plano`);
+                                      }
+                                    }}
+                                    className="px-2 py-1 rounded-lg bg-purple-600/30 text-purple-200 hover:bg-purple-600 text-[10px] font-bold transition-colors cursor-pointer"
+                                    title="Localizar en el plano"
+                                  >
+                                    Ver
+                                  </button>
+                                )}
+                                {onVerProducto && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onVerProducto(prod)}
+                                    className="p-1 rounded-lg text-blue-400 hover:bg-blue-400/10 transition-colors cursor-pointer"
+                                    title="Editar producto"
+                                  >
+                                    <span className="material-symbols-outlined text-[15px]">edit</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                          {productosCandidatosGondola.length === 0 && (
+                            <div className="p-3 text-center text-xs text-slate-500 italic">
+                              No se encontraron productos.
+                            </div>
+                          )}
                         </div>
                       </div>
                     </div>
-
-                    {/* Color del Texto (Negro o Blanco, oculto en líneas estéticas) */}
-                    {elementoSeleccionado.tipo !== "linea" && (
-                      <div>
-                        <label className={`text-[11px] font-bold ${t.textSecondary} block mb-1.5`}>Color del texto:</label>
-                        <div className="grid grid-cols-2 gap-2">
-                          <button
-                            type="button"
-                            onClick={() => updateElemento("textColor", "#090d16")}
-                            className={`py-2 px-3 rounded-xl border flex items-center justify-center gap-2 text-xs font-black transition-all shadow-sm ${
-                              (elementoSeleccionado.textColor || "#090d16") === "#090d16"
-                                ? "bg-slate-900 border-amber-400 text-white ring-2 ring-amber-400/30"
-                                : "bg-slate-950/60 border-white/10 text-slate-400 hover:text-white hover:bg-slate-900"
-                            }`}
-                          >
-                            <span className="w-3.5 h-3.5 rounded-full bg-black border border-white/40 shadow-inner"></span>
-                            <span>Letra Negra</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => updateElemento("textColor", "#ffffff")}
-                            className={`py-2 px-3 rounded-xl border flex items-center justify-center gap-2 text-xs font-black transition-all shadow-sm ${
-                              elementoSeleccionado.textColor === "#ffffff"
-                                ? "bg-slate-800 border-amber-400 text-white ring-2 ring-amber-400/30"
-                                : "bg-slate-950/60 border-white/10 text-slate-400 hover:text-white hover:bg-slate-900"
-                            }`}
-                          >
-                            <span className="w-3.5 h-3.5 rounded-full bg-white border border-black/20 shadow-sm"></span>
-                            <span>Letra Blanca</span>
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Rotación Libre (para cuadros y líneas) */}
-                    <div className="pt-2 border-t border-white/5 space-y-2">
-                      <div className="flex items-center justify-between">
-                        <label className="text-[10px] font-extrabold text-purple-300 uppercase tracking-wider flex items-center gap-1">
-                          <span className="material-symbols-outlined text-[13px]">rotate_right</span>
-                          <span>Girar / Ángulo</span>
-                        </label>
-                        <span className="text-[11px] font-mono font-bold text-purple-200">
-                          {elementoSeleccionado.rotacion || 0}°
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="range"
-                          min="0"
-                          max="359"
-                          disabled={elementoSeleccionado.bloqueado}
-                          value={elementoSeleccionado.rotacion || 0}
-                          onChange={(e) => updateElemento("rotacion", parseInt(e.target.value, 10) || 0)}
-                          className="flex-1 accent-purple-500 cursor-pointer"
-                        />
-                        <input
-                          type="number"
-                          min="0"
-                          max="359"
-                          disabled={elementoSeleccionado.bloqueado}
-                          value={elementoSeleccionado.rotacion || 0}
-                          onChange={(e) => {
-                            const raw = parseInt(e.target.value, 10) || 0;
-                            updateElemento("rotacion", ((raw % 360) + 360) % 360);
-                          }}
-                          className={`w-14 p-1 rounded-lg ${t.bgInput} border ${t.border} text-xs font-mono font-bold text-center ${t.text}`}
-                        />
-                      </div>
-                      <div className="grid grid-cols-7 gap-1">
-                        {[
-                          { label: "-90°", delta: -90 },
-                          { label: "-45°", delta: -45 },
-                          { label: "-15°", delta: -15 },
-                          { label: "0°", reset: true },
-                          { label: "+15°", delta: 15 },
-                          { label: "+45°", delta: 45 },
-                          { label: "+90°", delta: 90 }
-                        ].map((btn) => (
-                          <button
-                            key={btn.label}
-                            type="button"
-                            disabled={elementoSeleccionado.bloqueado}
-                            onClick={() => {
-                              const nextDeg = btn.reset
-                                ? 0
-                                : (((elementoSeleccionado.rotacion || 0) + btn.delta) % 360 + 360) % 360;
-                              updateElemento("rotacion", nextDeg);
-                            }}
-                            className="py-1 rounded-lg text-[10px] font-bold border border-purple-500/30 bg-purple-500/10 hover:bg-purple-500/25 text-purple-200 disabled:opacity-40 transition-all"
-                          >
-                            {btn.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    {/* Posición & Tamaño Exactos */}
-                    <div className="pt-2 border-t border-white/5 space-y-2">
-                      <div className="flex items-center justify-between">
-                        <div className="text-[10px] font-extrabold text-amber-400 uppercase tracking-wider">
-                          Dimensiones Milimétricas
-                        </div>
-                        {elementoSeleccionado.bloqueado && (
-                          <span className="text-[10px] text-amber-300 font-bold bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 rounded-md flex items-center gap-1">
-                            <span className="material-symbols-outlined text-[12px]">lock</span>
-                            <span>Posición Fijada</span>
-                          </span>
-                        )}
-                      </div>
-                      <div className="grid grid-cols-2 gap-2 text-xs">
-                        <div>
-                          <span className={`text-[10px] ${t.textSecondary}`}>X:</span>
-                          <input
-                            type="number"
-                            disabled={elementoSeleccionado.bloqueado}
-                            value={elementoSeleccionado.x}
-                            onChange={(e) => updateElemento("x", parseInt(e.target.value) || 0)}
-                            className={`w-full p-1.5 rounded-lg ${t.bgInput} border ${t.border} text-xs font-mono font-bold ${t.text} ${
-                              elementoSeleccionado.bloqueado ? "opacity-60 cursor-not-allowed bg-amber-500/5 border-amber-500/20" : ""
-                            }`}
-                            title={elementoSeleccionado.bloqueado ? "Desbloquea el candado arriba para modificar posición" : "Posición X"}
-                          />
-                        </div>
-                        <div>
-                          <span className={`text-[10px] ${t.textSecondary}`}>Y:</span>
-                          <input
-                            type="number"
-                            disabled={elementoSeleccionado.bloqueado}
-                            value={elementoSeleccionado.y}
-                            onChange={(e) => updateElemento("y", parseInt(e.target.value) || 0)}
-                            className={`w-full p-1.5 rounded-lg ${t.bgInput} border ${t.border} text-xs font-mono font-bold ${t.text} ${
-                              elementoSeleccionado.bloqueado ? "opacity-60 cursor-not-allowed bg-amber-500/5 border-amber-500/20" : ""
-                            }`}
-                            title={elementoSeleccionado.bloqueado ? "Desbloquea el candado arriba para modificar posición" : "Posición Y"}
-                          />
-                        </div>
-                        <div>
-                          <span className={`text-[10px] ${t.textSecondary}`}>Ancho (W):</span>
-                          <input
-                            type="number"
-                            disabled={elementoSeleccionado.bloqueado}
-                            value={elementoSeleccionado.w}
-                            onChange={(e) => updateElemento("w", Math.max(elementoSeleccionado.tipo === "linea" ? 4 : 10, parseInt(e.target.value, 10) || 20))}
-                            className={`w-full p-1.5 rounded-lg ${t.bgInput} border ${t.border} text-xs font-mono font-bold ${t.text} ${
-                              elementoSeleccionado.bloqueado ? "opacity-60 cursor-not-allowed bg-amber-500/5 border-amber-500/20" : ""
-                            }`}
-                            title={elementoSeleccionado.bloqueado ? "Desbloquea el candado arriba para modificar dimensiones" : "Ancho (W)"}
-                          />
-                        </div>
-                        <div>
-                          <span className={`text-[10px] ${t.textSecondary}`}>Alto (H):</span>
-                          <input
-                            type="number"
-                            disabled={elementoSeleccionado.bloqueado}
-                            value={elementoSeleccionado.h}
-                            onChange={(e) => updateElemento("h", Math.max(elementoSeleccionado.tipo === "linea" ? 4 : 10, parseInt(e.target.value, 10) || 20))}
-                            className={`w-full p-1.5 rounded-lg ${t.bgInput} border ${t.border} text-xs font-mono font-bold ${t.text} ${
-                              elementoSeleccionado.bloqueado ? "opacity-60 cursor-not-allowed bg-amber-500/5 border-amber-500/20" : ""
-                            }`}
-                            title={elementoSeleccionado.bloqueado ? "Desbloquea el candado arriba para modificar dimensiones" : "Alto (H)"}
-                          />
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Botones de Acción Rápida: Copiar, Pegar, Duplicar */}
-                    <div className="pt-2 space-y-1.5">
-                      <div className="grid grid-cols-2 gap-1.5">
-                        <button
-                          onClick={copiarSeleccionado}
-                          className="py-2 px-2 rounded-xl text-xs font-bold border border-blue-500/30 bg-blue-500/10 hover:bg-blue-500/20 text-blue-200 flex items-center justify-center gap-1.5 transition-all shadow-sm"
-                          title="Copiar elemento seleccionado (Ctrl+C)"
-                        >
-                          <span className="material-symbols-outlined" style={{ fontSize: 16 }}>content_copy</span>
-                          <span>Copiar (Ctrl+C)</span>
-                        </button>
-                        <button
-                          onClick={pegarElemento}
-                          disabled={!portapapeles}
-                          className={`py-2 px-2 rounded-xl text-xs font-bold border transition-all flex items-center justify-center gap-1.5 shadow-sm ${
-                            portapapeles
-                              ? "border-purple-500/40 bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 cursor-pointer"
-                              : "border-white/5 bg-white/5 opacity-40 cursor-not-allowed text-slate-400"
-                          }`}
-                          title={portapapeles ? `Pegar "${portapapeles.nombre || portapapeles.id}" (Ctrl+V)` : "Portapapeles vacío"}
-                        >
-                          <span className="material-symbols-outlined" style={{ fontSize: 16 }}>content_paste</span>
-                          <span>Pegar (Ctrl+V)</span>
-                        </button>
-                      </div>
-
-                      {/* Duplicar Direccional */}
-                      <div className="pt-1 space-y-1">
-                        <span className={`text-[10px] font-bold ${t.textSecondary} uppercase tracking-wider block`}>
-                          Duplicar en dirección:
-                        </span>
-                        <div className="grid grid-cols-2 gap-1.5">
-                          <button
-                            onClick={() => duplicarSeleccionado("arriba")}
-                            className="py-1.5 px-2 rounded-xl text-xs font-bold border border-white/10 bg-white/5 hover:bg-white/10 text-white flex items-center justify-center gap-1.5 transition-all shadow-sm hover:scale-[1.02]"
-                            title="Duplicar hacia arriba (Ctrl+Shift+D o Alt+↑)"
-                          >
-                            <span className="material-symbols-outlined" style={{ fontSize: 16 }}>north</span>
-                            <span>Arriba</span>
-                          </button>
-                          <button
-                            onClick={() => duplicarSeleccionado("abajo")}
-                            className="py-1.5 px-2 rounded-xl text-xs font-bold border border-white/10 bg-white/5 hover:bg-white/10 text-white flex items-center justify-center gap-1.5 transition-all shadow-sm hover:scale-[1.02]"
-                            title="Duplicar hacia abajo (Ctrl+D o Alt+↓)"
-                          >
-                            <span className="material-symbols-outlined" style={{ fontSize: 16 }}>south</span>
-                            <span>Abajo</span>
-                          </button>
-                          <button
-                            onClick={() => duplicarSeleccionado("izquierda")}
-                            className="py-1.5 px-2 rounded-xl text-xs font-bold border border-white/10 bg-white/5 hover:bg-white/10 text-white flex items-center justify-center gap-1.5 transition-all shadow-sm hover:scale-[1.02]"
-                            title="Duplicar hacia la izquierda (Alt+←)"
-                          >
-                            <span className="material-symbols-outlined" style={{ fontSize: 16 }}>west</span>
-                            <span>Izquierda</span>
-                          </button>
-                          <button
-                            onClick={() => duplicarSeleccionado("derecha")}
-                            className="py-1.5 px-2 rounded-xl text-xs font-bold border border-white/10 bg-white/5 hover:bg-white/10 text-white flex items-center justify-center gap-1.5 transition-all shadow-sm hover:scale-[1.02]"
-                            title="Duplicar hacia la derecha (Alt+→)"
-                          >
-                            <span className="material-symbols-outlined" style={{ fontSize: 16 }}>east</span>
-                            <span>Derecha</span>
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-
-                  </div>
-                ) : (
-                  <div className="py-14 text-center space-y-3">
-                    <span className="material-symbols-outlined text-slate-500" style={{ fontSize: 36 }}>ads_click</span>
-                    <p className={`text-xs ${t.textSecondary}`}>
-                      Toca cualquier góndola o zona en el lienzo para ver y editar sus propiedades.
-                    </p>
-                    <div className="p-3 rounded-2xl bg-white/5 border border-white/5 text-left text-[11px] text-slate-300 space-y-1.5">
-                      <p className="font-bold text-amber-300 flex items-center gap-1">
-                        <span className="material-symbols-outlined" style={{ fontSize: 15 }}>layers</span>
-                        <span>Selección Múltiple:</span>
-                      </p>
-                      <p>• Mantén <strong>Shift + Clic</strong> en varios módulos para sumarlos a la selección.</p>
-                      <p>• O arrastra con <strong>Shift</strong> sobre el lienzo para trazar una caja de selección.</p>
-                      <p>• Presiona <strong>Ctrl + A</strong> para seleccionar todos los módulos.</p>
-                    </div>
-                    {portapapeles && (
-                      <button
-                        onClick={pegarElemento}
-                        className="mx-auto px-4 py-2 rounded-xl text-xs font-bold bg-purple-600/30 text-purple-200 border border-purple-500/40 hover:bg-purple-600/50 flex items-center gap-2 transition-all shadow-md"
-                      >
-                        <span className="material-symbols-outlined" style={{ fontSize: 16 }}>content_paste</span>
-                        <span>Pegar módulos del portapapeles (Ctrl+V)</span>
-                      </button>
-                    )}
-                  </div>
+                  )
                 )}
               </div>
 
-              <div className="pt-3 border-t border-white/5 text-[11px] text-slate-400 space-y-1">
-                <p>💡 <strong>Atajos del teclado:</strong></p>
-                <p>• <code>Shift + Clic / Arrastre</code>: Selección múltiple</p>
-                <p>• <code>Ctrl + A</code>: Seleccionar todo el plano</p>
-                <p>• <code>Ctrl + C / Ctrl + V</code>: Copiar / Pegar</p>
-                <p>• <code>Ctrl + D</code>: Duplicar abajo (<code>+Shift</code>: arriba)</p>
-                <p>• <code>Alt + Flechas</code>: Duplicar en cualquier dirección</p>
-                <p>• <code>Supr / Backspace</code>: Eliminar seleccionados</p>
-                <p>• <code>Ctrl + Z / Ctrl + Y</code>: Deshacer / Rehacer</p>
-              </div>
+              {/* Atajos de teclado en acordeón discreto */}
+              <details className="pt-2.5 border-t border-white/5 text-[11px] text-slate-400 group">
+                <summary className="cursor-pointer font-bold flex items-center justify-between text-slate-300 hover:text-white transition-colors select-none py-1">
+                  <span className="flex items-center gap-1.5">
+                    <span className="material-symbols-outlined text-[15px] text-amber-400">keyboard</span>
+                    <span>💡 Atajos del teclado</span>
+                  </span>
+                  <span className="material-symbols-outlined text-[16px] group-open:rotate-180 transition-transform">expand_more</span>
+                </summary>
+                <div className="mt-1.5 space-y-1 text-slate-400 pl-1">
+                  <p>• <code>Shift + Clic / Arrastre</code>: Selección múltiple</p>
+                  <p>• <code>Ctrl + A</code>: Seleccionar todo el plano</p>
+                  <p>• <code>Ctrl + C / Ctrl + V</code>: Copiar / Pegar</p>
+                  <p>• <code>Ctrl + D</code>: Duplicar abajo (<code>+Shift</code>: arriba)</p>
+                  <p>• <code>Alt + Flechas</code>: Duplicar en cualquier dirección</p>
+                  <p>• <code>Supr / Backspace</code>: Eliminar seleccionados</p>
+                  <p>• <code>Ctrl + Z / Ctrl + Y</code>: Deshacer / Rehacer</p>
+                </div>
+              </details>
             </div>
-          ) : (
+                    ) : (
             /* DETALLE DE PASILLO Y PRODUCTOS (MODO INTERACTIVO) */
             <div 
               className={`p-5 rounded-3xl border ${t.border} ${t.bgCard} shadow-lg h-full flex flex-col justify-between overflow-y-auto ${
@@ -3541,6 +5398,7 @@ export default function MapaSupermercadoLeaflet({
             </div>
           )}
         </div>
+      )}
 
       </div>
     </div>

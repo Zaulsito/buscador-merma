@@ -404,6 +404,16 @@ export default function ManageSectoresAuditoria({
       ? (nuevoSeccion || categoriasUnicas[0]?.nombre || "General")
       : seccionActiva;
 
+    const nombreLimpio = nuevoNombre.trim();
+    const yaExiste = sectores.some(
+      s => (s.seccion || "").toLowerCase() === targetSeccion.toLowerCase() &&
+           (s.nombre || "").trim().toLowerCase() === nombreLimpio.toLowerCase()
+    );
+    if (yaExiste) {
+      toast.error(`Ya existe el sector "${nombreLimpio}" en ${targetSeccion}`);
+      return;
+    }
+
     const items = nuevoItemsTexto
       ? nuevoItemsTexto.split(/[,;\n]+/).map(s => s.trim()).filter(Boolean)
       : [];
@@ -411,7 +421,7 @@ export default function ManageSectoresAuditoria({
     try {
       await addDoc(collection(db, "auditoria_sectores"), {
         seccion: targetSeccion,
-        nombre: nuevoNombre.trim(),
+        nombre: nombreLimpio,
         tipo: nuevoTipo || "Pasillo",
         items,
         orden: sectores.filter(s => (s.seccion || "").toLowerCase() === targetSeccion.toLowerCase()).length + 1,
