@@ -78,21 +78,19 @@ const normalizeText = (text) => {
     .trim();
 };
 
-// Normalizar código de pasillo (ej: "Pasillo 14-A" -> "14A", "16C" -> "16C", "5-D" -> "5D")
+// Normalizar código de pasillo (ej: "Pasillo 14-A" -> "14A", "16C" -> "16C", "10-C2" -> "10C2")
 const extraerCodigoPasillo = (texto) => {
   if (!texto) return null;
-  const match = String(texto).match(/(\d+)[\s-_]*([A-Da-d])/);
+  const match = String(texto).match(/(\d+)[\s-_]*([A-Da-d]\d*)/);
   if (match) return (match[1] + match[2]).toUpperCase();
-  const matchSingle = String(texto).match(/(\d+[A-Da-d])/);
-  if (matchSingle) return matchSingle[1].toUpperCase();
   return null;
 };
 
-// Formatear código de pasillo con guión estándar (ej: "9D" -> "9-D", "11d" -> "11-D")
+// Formatear código de pasillo con guión estándar (ej: "9D" -> "9-D", "10c2" -> "10-C2", "Pasillo 11-C" -> "11-C")
 const formatearCodigoPasillo = (cod) => {
   if (!cod) return "";
-  const clean = String(cod).trim();
-  const match = clean.match(/^(\d+)[\s-_]*([A-Za-z])$/);
+  const clean = String(cod).trim().replace(/^pasillo\s+/i, "").trim();
+  const match = clean.match(/^(\d+)[\s-_]*([A-Za-z]\d*)$/);
   if (match) return `${match[1]}-${match[2].toUpperCase()}`;
   return clean.toUpperCase();
 };
@@ -238,6 +236,10 @@ export default function MapaSupermercadoLeaflet({
 
   // Elementos del plano (Góndolas, Zonas, Corredores)
   const [elementos, setElementos] = useState([]);
+  const elementosRef = useRef([]);
+  useEffect(() => {
+    elementosRef.current = elementos;
+  }, [elementos]);
   const [cargandoPlano, setCargandoPlano] = useState(true);
   const [guardandoPlano, setGuardandoPlano] = useState(false);
 
@@ -1789,59 +1791,84 @@ ${shapesXml}
   };
 
   // Actualizar Pasillo y Lado (Izquierdo / Derecho / Único) de la góndola seleccionada
-  const updatePasilloYLado = (nuevoPasillo, nuevoLado) => {
+  const updatePasilloYLado = useCallback(async (nuevoPasillo, nuevoLado, { persistir = false, mostrarToast = false } = {}) => {
     if (!seleccionId) return;
-    setElementos(prev => {
-      const next = prev.map(el => {
-        if (el.id !== seleccionId) return el;
-        const pLimpio = (nuevoPasillo !== undefined ? nuevoPasillo : (el.pasillo || "")).trim();
-        const lLimpio = (nuevoLado !== undefined ? nuevoLado : (el.lado || "")).trim();
-        
-        const codPasillo = pLimpio ? formatearCodigoPasillo(pLimpio) : "";
-        let codigoGen = codPasillo;
-        if (lLimpio && lLimpio !== "Único") {
-          codigoGen = `${codPasillo} ${lLimpio}`.trim();
-        }
+    let ubicacionTexto = "";
+    const next = elementosRef.current.map(el => {
+      if (el.id !== seleccionId) return el;
+      const pLimpio = (nuevoPasillo !== undefined ? nuevoPasillo : (el.pasillo || "")).trim();
+      const lLimpio = (nuevoLado !== undefined ? nuevoLado : (el.lado || "")).trim();
 
-        return {
-          ...el,
-          pasillo: codPasillo,
-          lado: lLimpio,
-          codigo: codigoGen ? `Pasillo ${codigoGen}` : (el.codigo || "")
-        };
-      });
-      pushHistory(next);
-      return next;
+      const codPasillo = pLimpio ? formatearCodigoPasillo(pLimpio) : "";
+      let codigoGen = codPasillo;
+      if (codPasillo && lLimpio && lLimpio !== "Único") {
+        codigoGen = `${codPasillo} ${lLimpio}`.trim();
+      }
+      ubicacionTexto = codigoGen ? `Pasillo ${codigoGen}` : "";
+
+      return {
+        ...el,
+        tipoUbicacion: "pasillo",
+        pasillo: codPasillo,
+        lado: lLimpio,
+        gondola: "",
+        codigo: ubicacionTexto
+      };
     });
-  };
+
+    elementosRef.current = next;
+    setElementos(next);
+    pushHistory(next);
+
+    if (persistir) {
+      try {
+        await syncPlanoNube(next);
+        if (mostrarToast && ubicacionTexto) {
+          toast.success(`Ubicación guardada: ${ubicacionTexto}`);
+        }
+      } catch (err) {
+        console.error("Error sincronizando pasillo en Firestore:", err);
+        toast.error("No se pudo guardar la ubicación en la nube");
+      }
+    }
+  }, [seleccionId, pushHistory, syncPlanoNube]);
 
   // Actualizar Pasillo y Lado en lote para selección múltiple
-  const updatePasilloYLadoEnLote = (nuevoPasillo, nuevoLado) => {
+  const updatePasilloYLadoEnLote = useCallback(async (nuevoPasillo, nuevoLado) => {
     if (!seleccionIds || seleccionIds.length === 0) return;
-    setElementos(prev => {
-      const next = prev.map(el => {
-        if (!seleccionIds.includes(el.id)) return el;
-        const pLimpio = (nuevoPasillo !== undefined ? nuevoPasillo : (el.pasillo || "")).trim();
-        const lLimpio = (nuevoLado !== undefined ? nuevoLado : (el.lado || "")).trim();
-        
-        const codPasillo = pLimpio ? formatearCodigoPasillo(pLimpio) : "";
-        let codigoGen = codPasillo;
-        if (lLimpio && lLimpio !== "Único") {
-          codigoGen = `${codPasillo} ${lLimpio}`.trim();
-        }
+    const next = elementosRef.current.map(el => {
+      if (!seleccionIds.includes(el.id)) return el;
+      const pLimpio = (nuevoPasillo !== undefined ? nuevoPasillo : (el.pasillo || "")).trim();
+      const lLimpio = (nuevoLado !== undefined ? nuevoLado : (el.lado || "")).trim();
 
-        return {
-          ...el,
-          pasillo: codPasillo,
-          lado: lLimpio,
-          codigo: codigoGen ? `Pasillo ${codigoGen}` : (el.codigo || "")
-        };
-      });
-      pushHistory(next);
-      return next;
+      const codPasillo = pLimpio ? formatearCodigoPasillo(pLimpio) : "";
+      let codigoGen = codPasillo;
+      if (codPasillo && lLimpio && lLimpio !== "Único") {
+        codigoGen = `${codPasillo} ${lLimpio}`.trim();
+      }
+
+      return {
+        ...el,
+        tipoUbicacion: "pasillo",
+        pasillo: codPasillo,
+        lado: lLimpio,
+        gondola: "",
+        codigo: codigoGen ? `Pasillo ${codigoGen}` : (el.codigo || "")
+      };
     });
-    toast.success(`Ubicación actualizada en ${seleccionIds.length} módulos`);
-  };
+
+    elementosRef.current = next;
+    setElementos(next);
+    pushHistory(next);
+
+    try {
+      await syncPlanoNube(next);
+      toast.success(`Ubicación guardada en ${seleccionIds.length} módulos`);
+    } catch (err) {
+      console.error("Error sincronizando lote en Firestore:", err);
+      toast.error("Error al guardar las ubicaciones en la nube");
+    }
+  }, [seleccionIds, pushHistory, syncPlanoNube]);
 
   const elementoSeleccionado = useMemo(() => {
     return seleccionIds.length === 1 ? elementos.find(e => e.id === seleccionIds[0]) : null;
@@ -2018,27 +2045,38 @@ ${shapesXml}
     return Array.from(mapa.values()).sort((a, b) => a.nombre.localeCompare(b.nombre, "es", { numeric: true }));
   }, [seccionActivaElemento, sectores, elementos]);
 
-  // Pasillos creados para la sección del elemento seleccionado
+  // Pasillos creados para la sección del elemento seleccionado (unificados sin duplicar "11-C" y "Pasillo 11-C")
   const pasillosDeSeccion = useMemo(() => {
     if (!seccionActivaElemento) return [];
     const secNorm = normalizeText(seccionActivaElemento);
     const mapa = new Map();
+    const getClavePasillo = (txt) => {
+      const cod = extraerCodigoPasillo(txt);
+      if (cod) return cod.toLowerCase();
+      return normalizeText(txt || "").replace(/^pasillo\s+/, "").trim();
+    };
 
-    // 1. Desde sectores de Firestore
+    // 1. Desde sectores de Firestore (excluye estrictamente tipo Góndola)
     (sectores || []).forEach(s => {
       if (normalizeText(s.seccion) === secNorm) {
         const nom = (s.nombre || "").trim();
         const tipoNorm = normalizeText(s.tipo || "");
-        const isPasillo = tipoNorm === "pasillo" || !normalizeText(nom).includes("gondola");
-        if (isPasillo && nom && !mapa.has(normalizeText(nom))) {
-          mapa.set(normalizeText(nom), {
-            id: s.id,
-            nombre: nom,
-            seccion: s.seccion,
-            tipo: "Pasillo",
-            origen: "firestore",
-            firestoreId: s.id
-          });
+        const isGondola = tipoNorm === "gondola" || normalizeText(nom).includes("gondola");
+        if (!isGondola && nom) {
+          const key = getClavePasillo(nom);
+          const cod = extraerCodigoPasillo(nom);
+          const labelLimpio = cod ? formatearCodigoPasillo(cod) : nom.replace(/^pasillo\s+/i, "").trim();
+          if (key && !mapa.has(key)) {
+            mapa.set(key, {
+              id: s.id,
+              nombre: labelLimpio || nom,
+              nombreOriginal: nom,
+              seccion: s.seccion,
+              tipo: "Pasillo",
+              origen: "firestore",
+              firestoreId: s.id
+            });
+          }
         }
       }
     });
@@ -2047,14 +2085,18 @@ ${shapesXml}
     (elementos || []).forEach(el => {
       if (normalizeText(el.seccion) === secNorm) {
         const p = (el.pasillo || "").trim();
-        if (p && !mapa.has(normalizeText(p))) {
-          mapa.set(normalizeText(p), {
-            id: `map_${el.id}`,
-            nombre: p,
-            seccion: el.seccion,
-            tipo: "Pasillo",
-            origen: "mapa"
-          });
+        if (p) {
+          const key = getClavePasillo(p);
+          const labelLimpio = formatearCodigoPasillo(p);
+          if (key && !mapa.has(key)) {
+            mapa.set(key, {
+              id: `map_${el.id}`,
+              nombre: labelLimpio || p,
+              seccion: el.seccion,
+              tipo: "Pasillo",
+              origen: "mapa"
+            });
+          }
         }
       }
     });
@@ -2109,21 +2151,32 @@ ${shapesXml}
     if (!seccionFiltroCategorizar) return [];
     const secNorm = normalizeText(seccionFiltroCategorizar);
     const mapa = new Map();
+    const getClavePasillo = (txt) => {
+      const cod = extraerCodigoPasillo(txt);
+      if (cod) return cod.toLowerCase();
+      return normalizeText(txt || "").replace(/^pasillo\s+/, "").trim();
+    };
 
     (sectores || []).forEach(s => {
       if (normalizeText(s.seccion) === secNorm) {
         const nom = (s.nombre || "").trim();
         const tipoNorm = normalizeText(s.tipo || "");
-        const isPasillo = tipoNorm === "pasillo" || !normalizeText(nom).includes("gondola");
-        if (isPasillo && nom && !mapa.has(normalizeText(nom))) {
-          mapa.set(normalizeText(nom), {
-            id: s.id,
-            nombre: nom,
-            seccion: s.seccion,
-            tipo: "Pasillo",
-            origen: "firestore",
-            firestoreId: s.id
-          });
+        const isGondola = tipoNorm === "gondola" || normalizeText(nom).includes("gondola");
+        if (!isGondola && nom) {
+          const key = getClavePasillo(nom);
+          const cod = extraerCodigoPasillo(nom);
+          const labelLimpio = cod ? formatearCodigoPasillo(cod) : nom.replace(/^pasillo\s+/i, "").trim();
+          if (key && !mapa.has(key)) {
+            mapa.set(key, {
+              id: s.id,
+              nombre: labelLimpio || nom,
+              nombreOriginal: nom,
+              seccion: s.seccion,
+              tipo: "Pasillo",
+              origen: "firestore",
+              firestoreId: s.id
+            });
+          }
         }
       }
     });
@@ -2131,14 +2184,18 @@ ${shapesXml}
     (elementos || []).forEach(el => {
       if (normalizeText(el.seccion) === secNorm) {
         const p = (el.pasillo || "").trim();
-        if (p && !mapa.has(normalizeText(p))) {
-          mapa.set(normalizeText(p), {
-            id: `map_${el.id}`,
-            nombre: p,
-            seccion: el.seccion,
-            tipo: "Pasillo",
-            origen: "mapa"
-          });
+        if (p) {
+          const key = getClavePasillo(p);
+          const labelLimpio = formatearCodigoPasillo(p);
+          if (key && !mapa.has(key)) {
+            mapa.set(key, {
+              id: `map_${el.id}`,
+              nombre: labelLimpio || p,
+              seccion: el.seccion,
+              tipo: "Pasillo",
+              origen: "mapa"
+            });
+          }
         }
       }
     });
@@ -2161,74 +2218,116 @@ ${shapesXml}
   }, [gondolasDeSeccion]);
 
   // Actualizar Góndola asignada
-  const updateGondolaAsignada = useCallback((nombreGondola) => {
+  const updateGondolaAsignada = useCallback(async (nombreGondola, { persistir = false, mostrarToast = false } = {}) => {
     if (!seleccionId) return;
     const gLimpio = (nombreGondola || "").trim();
-    setElementos(prev => {
-      const next = prev.map(el => {
-        if (el.id !== seleccionId) return el;
-        return {
-          ...el,
-          tipoUbicacion: "gondola",
-          gondola: gLimpio,
-          codigo: gLimpio,
-          pasillo: "",
-          lado: ""
-        };
-      });
-      pushHistory(next);
-      return next;
+    const next = elementosRef.current.map(el => {
+      if (el.id !== seleccionId) return el;
+      return {
+        ...el,
+        tipoUbicacion: "gondola",
+        gondola: gLimpio,
+        codigo: gLimpio,
+        pasillo: "",
+        lado: ""
+      };
     });
-  }, [seleccionId, pushHistory]);
+
+    elementosRef.current = next;
+    setElementos(next);
+    pushHistory(next);
+
+    if (persistir) {
+      try {
+        await syncPlanoNube(next);
+        if (mostrarToast && gLimpio) {
+          toast.success(`Ubicación guardada: ${gLimpio}`);
+        }
+      } catch (err) {
+        console.error("Error sincronizando góndola en Firestore:", err);
+        toast.error("No se pudo guardar la góndola en la nube");
+      }
+    }
+  }, [seleccionId, pushHistory, syncPlanoNube]);
 
   // Crear góndola en Firestore y asignarla al elemento
   const crearYAplicarGondola = useCallback(async (nombreGondola) => {
     const gLimpio = (nombreGondola || "").trim();
     if (!gLimpio) return;
     const sec = elementoSeleccionado?.seccion || "General";
+    const secNorm = normalizeText(sec);
+    const gNorm = normalizeText(gLimpio);
+
     try {
-      await addDoc(collection(db, "auditoria_sectores"), {
-        nombre: gLimpio,
-        seccion: sec,
-        tipo: "Góndola",
-        items: [],
-        productos: [],
-        createdAt: serverTimestamp()
-      });
-      updateGondolaAsignada(gLimpio);
+      const yaExiste = (sectores || []).some(s =>
+        normalizeText(s.seccion) === secNorm && normalizeText(s.nombre) === gNorm
+      );
+
+      if (!yaExiste) {
+        await addDoc(collection(db, "auditoria_sectores"), {
+          nombre: gLimpio,
+          seccion: sec,
+          tipo: "Góndola",
+          items: [],
+          productos: [],
+          createdAt: serverTimestamp()
+        });
+      }
+
+      await updateGondolaAsignada(gLimpio, { persistir: true });
       setInputNuevaGondola("");
-      toast.success(`Góndola "${gLimpio}" creada y asignada`);
+      toast.success(yaExiste ? `Góndola "${gLimpio}" asignada y guardada` : `Góndola "${gLimpio}" creada y guardada`);
       if (onRecargarSectores) onRecargarSectores();
     } catch (e) {
       console.error(e);
-      toast.error("Error al crear góndola");
+      toast.error("Error al guardar góndola");
     }
-  }, [elementoSeleccionado, updateGondolaAsignada, onRecargarSectores]);
+  }, [elementoSeleccionado, sectores, updateGondolaAsignada, onRecargarSectores]);
 
   // Crear pasillo en Firestore y asignarlo al elemento
   const crearYAplicarPasillo = useCallback(async (codPasillo) => {
     const pLimpio = (codPasillo || "").trim();
     if (!pLimpio) return;
     const sec = elementoSeleccionado?.seccion || "General";
+    const secNorm = normalizeText(sec);
     const formateado = formatearCodigoPasillo(pLimpio);
+    const nombreSector = `Pasillo ${formateado}`;
+    const codExtraido = extraerCodigoPasillo(formateado);
+    const ladoActual = elementoSeleccionado?.lado || "Único";
+
     try {
-      await addDoc(collection(db, "auditoria_sectores"), {
-        nombre: `Pasillo ${formateado}`,
-        seccion: sec,
-        tipo: "Pasillo",
-        items: [],
-        productos: [],
-        createdAt: serverTimestamp()
+      const yaExiste = (sectores || []).some(s => {
+        if (normalizeText(s.seccion) !== secNorm) return false;
+        if (normalizeText(s.nombre) === normalizeText(nombreSector)) return true;
+        if (codExtraido && extraerCodigoPasillo(s.nombre) === codExtraido) return true;
+        return false;
       });
-      updatePasilloYLado(formateado, elementoSeleccionado?.lado || "Único");
+
+      if (!yaExiste) {
+        await addDoc(collection(db, "auditoria_sectores"), {
+          nombre: nombreSector,
+          seccion: sec,
+          tipo: "Pasillo",
+          items: [],
+          productos: [],
+          createdAt: serverTimestamp()
+        });
+      }
+
+      await updatePasilloYLado(formateado, ladoActual, { persistir: true });
       setInputNuevoPasillo("");
-      toast.success(`Pasillo "${formateado}" creado y asignado`);
+      const ladoLabel = ladoActual && ladoActual !== "Único" ? ` ${ladoActual}` : "";
+      toast.success(
+        yaExiste
+          ? `Pasillo "${formateado}${ladoLabel}" asignado y guardado`
+          : `Pasillo "${formateado}${ladoLabel}" creado y guardado`
+      );
       if (onRecargarSectores) onRecargarSectores();
     } catch (e) {
       console.error(e);
-      toast.error("Error al crear pasillo");
+      toast.error("Error al guardar pasillo");
     }
-  }, [elementoSeleccionado, updatePasilloYLado, onRecargarSectores]);
+  }, [elementoSeleccionado, sectores, updatePasilloYLado, onRecargarSectores]);
 
   // Eliminar góndola o pasillo de la sección (Firestore + desvincular del mapa)
   const eliminarGondolaOPasillo = useCallback(async (item) => {
@@ -2239,8 +2338,8 @@ ${shapesXml}
         await deleteDoc(doc(db, "auditoria_sectores", item.firestoreId));
       } else {
         const secNorm = normalizeText(seccionActivaElemento);
-        const match = (sectores || []).find(s => 
-          normalizeText(s.nombre) === normalizeText(item.nombre) && 
+        const match = (sectores || []).find(s =>
+          normalizeText(s.nombre) === normalizeText(item.nombre) &&
           normalizeText(s.seccion) === secNorm
         );
         if (match) {
@@ -2248,19 +2347,27 @@ ${shapesXml}
         }
       }
 
-      setElementos(prev => {
-        const next = prev.map(el => {
-          if (normalizeText(el.gondola || "") === normalizeText(item.nombre)) {
-            return { ...el, gondola: "", codigo: "" };
-          }
-          if (normalizeText(el.pasillo || "") === normalizeText(item.nombre) || normalizeText(el.codigo || "") === normalizeText(item.nombre)) {
-            return { ...el, pasillo: "", codigo: "" };
-          }
-          return el;
-        });
-        pushHistory(next);
-        return next;
+      const itemNorm = normalizeText(item.nombre);
+      const itemCod = extraerCodigoPasillo(item.nombre);
+      const next = elementosRef.current.map(el => {
+        if (normalizeText(el.gondola || "") === itemNorm) {
+          return { ...el, gondola: "", codigo: "" };
+        }
+        const elCod = extraerCodigoPasillo(el.pasillo || "");
+        if (
+          normalizeText(el.pasillo || "") === itemNorm ||
+          normalizeText(el.codigo || "") === itemNorm ||
+          (itemCod && elCod && elCod === itemCod && normalizeText(el.seccion || "") === normalizeText(seccionActivaElemento))
+        ) {
+          return { ...el, pasillo: "", lado: "", codigo: "" };
+        }
+        return el;
       });
+
+      elementosRef.current = next;
+      setElementos(next);
+      pushHistory(next);
+      await syncPlanoNube(next);
 
       toast.success(`Ubicación "${item.nombre}" eliminada`);
       if (onRecargarSectores) onRecargarSectores();
@@ -2268,7 +2375,7 @@ ${shapesXml}
       console.error(e);
       toast.error("Error al eliminar la ubicación");
     }
-  }, [seccionActivaElemento, sectores, pushHistory, onRecargarSectores]);
+  }, [seccionActivaElemento, sectores, pushHistory, syncPlanoNube, onRecargarSectores]);
 
   const elementosSeleccionados = useMemo(() => {
     return elementos.filter(e => seleccionIds.includes(e.id));
@@ -2664,7 +2771,7 @@ ${shapesXml}
         if (e.tipo === "linea") return false;
         const eCod = extraerCodigoPasillo(e.pasillo || e.codigo || e.nombre || "");
         if (eCod !== codPasillo) return false;
-        const eLado = normalizeText(e.lado || "");
+        const eLado = normalizeText(`${e.lado || ""} ${e.codigo || ""}`);
         if (esDerecho && eLado.includes("derech")) return true;
         if (esIzquierdo && eLado.includes("izquierd")) return true;
         return false;
@@ -2672,12 +2779,16 @@ ${shapesXml}
       if (match) return match;
     }
 
-    // 3. Coincidencia por código de pasillo (ej: "9-D" o "9D")
+    // 3. Coincidencia por código de pasillo (ej: "9-D" o "9D"), sin confundir lado opuesto
     if (codPasillo) {
       match = elementos.find(e => {
         if (e.tipo === "linea") return false;
         const eCod = extraerCodigoPasillo(e.pasillo || e.codigo || e.nombre || "");
-        return eCod === codPasillo;
+        if (eCod !== codPasillo) return false;
+        const eLado = normalizeText(`${e.lado || ""} ${e.codigo || ""}`);
+        if (esDerecho && eLado.includes("izquierd")) return false;
+        if (esIzquierdo && eLado.includes("derech")) return false;
+        return true;
       });
       if (match) return match;
     }
@@ -2735,53 +2846,96 @@ ${shapesXml}
     });
   };
 
-  // Búsqueda en tiempo real
+  // Búsqueda en tiempo real (respeta Pasillo + Lado exacto Izquierdo/Derecho y Góndolas)
   const resultadosBusqueda = useMemo(() => {
     if (!busqueda.trim()) return [];
-    const q = busqueda.toLowerCase().trim();
+    const q = normalizeText(busqueda);
 
     const matchPasillos = elementos.filter(e =>
       e.tipo !== "linea" && (
-        e.nombre?.toLowerCase().includes(q) ||
-        e.codigo?.toLowerCase().includes(q) ||
-        e.seccion?.toLowerCase().includes(q) ||
-        e.desc?.toLowerCase().includes(q)
+        normalizeText(e.nombre || "").includes(q) ||
+        normalizeText(e.codigo || "").includes(q) ||
+        normalizeText(e.gondola || "").includes(q) ||
+        normalizeText(`${e.pasillo || ""} ${e.lado || ""}`).includes(q) ||
+        normalizeText(e.seccion || "").includes(q) ||
+        normalizeText(e.desc || "").includes(q)
       )
     ).slice(0, 5).map(e => ({
       tipo: "pasillo",
-      titulo: `${e.nombre} &bull; ${e.seccion}`,
-      subtitulo: e.desc || "Zona del local",
+      titulo: `${e.nombre || e.codigo || "Góndola"} • ${e.seccion || "General"}`,
+      subtitulo: e.codigo || e.gondola || e.desc || "Zona del local",
       target: e
     }));
 
-    const matchProds = productos.filter(p => 
-      p.nombre?.toLowerCase().includes(q) ||
-      p.ean?.toLowerCase().includes(q) ||
-      p.ubicacion?.toLowerCase().includes(q)
+    const matchProds = productos.filter(p =>
+      normalizeText(p.nombre || "").includes(q) ||
+      normalizeText(p.ean || "").includes(q) ||
+      normalizeText(p.sku || "").includes(q) ||
+      normalizeText(p.ubicacion || p.sector || "").includes(q)
     ).slice(0, 8).map(p => {
-      const cod = extraerCodigoPasillo(p.ubicacion);
-      const target = elementos.find(e => e.tipo !== "linea" && (e.codigo === cod || e.nombre?.includes(p.ubicacion)));
+      const target = buscarGondolaPorUbicacion(p.ubicacion || p.sector, p.categoria || p.seccion);
       return {
         tipo: "producto",
         titulo: p.nombre,
-        subtitulo: `Ubicación: ${p.ubicacion || 'Sin asignar'}`,
+        subtitulo: `Ubicación: ${p.ubicacion || p.sector || "Sin asignar"}`,
         producto: p,
         target
       };
     });
 
     return [...matchProds, ...matchPasillos];
-  }, [busqueda, elementos, productos]);
+  }, [busqueda, elementos, productos, buscarGondolaPorUbicacion]);
 
-  // Productos ubicados en el pasillo seleccionado
+  // Productos ubicados exactamente en la góndola / lado de pasillo seleccionado
   const productosEnPasillo = useMemo(() => {
     if (!pasilloDetalle) return [];
-    const nombreMatch = pasilloDetalle.nombre?.toLowerCase();
+
+    // Caso 1: Góndola con nombre propio
+    if (pasilloDetalle.gondola || (pasilloDetalle.codigo && pasilloDetalle.tipoUbicacion === "gondola")) {
+      const targetGondola = normalizeText(pasilloDetalle.gondola || pasilloDetalle.codigo);
+      return productos.filter(p => {
+        const pUbi = normalizeText(p.ubicacion || p.sector || "");
+        return pUbi && pUbi === targetGondola;
+      });
+    }
+
+    // Caso 2: Pasillo con código y lado (distingue Izquierdo vs Derecho vs Único)
+    const codDetalle = extraerCodigoPasillo(pasilloDetalle.pasillo || pasilloDetalle.codigo || "");
+    const ladoDetalle = normalizeText(pasilloDetalle.lado || "");
+    const detalleEsDer = ladoDetalle.includes("derech");
+    const detalleEsIzq = ladoDetalle.includes("izquierd");
+
+    if (codDetalle) {
+      const ladoCanon = pasilloDetalle.lado && pasilloDetalle.lado !== "Único" ? ` ${pasilloDetalle.lado}` : "";
+      const ubiCanon = normalizeText(`Pasillo ${formatearCodigoPasillo(codDetalle)}${ladoCanon}`);
+      const ubiSinPrefijo = ubiCanon.replace(/^pasillo\s+/, "");
+
+      return productos.filter(p => {
+        const rawUbi = p.ubicacion || p.sector || "";
+        const pUbi = normalizeText(rawUbi);
+        if (!pUbi) return false;
+
+        if (pUbi === ubiCanon || pUbi === ubiSinPrefijo) return true;
+
+        const pCod = extraerCodigoPasillo(rawUbi);
+        if (pCod !== codDetalle) return false;
+
+        const prodEsDer = pUbi.includes("derech");
+        const prodEsIzq = pUbi.includes("izquierd");
+
+        if (detalleEsDer) return prodEsDer;
+        if (detalleEsIzq) return prodEsIzq;
+        return !prodEsDer && !prodEsIzq;
+      });
+    }
+
+    // Caso 3: Respaldo por nombre del módulo
+    const nombreMatch = normalizeText(pasilloDetalle.nombre || "");
+    if (!nombreMatch) return [];
     return productos.filter(p => {
-      const cod = extraerCodigoPasillo(p.ubicacion || p.sector);
-      return (pasilloDetalle.codigo && cod === pasilloDetalle.codigo) ||
-        (p.ubicacion && nombreMatch && p.ubicacion.toLowerCase().includes(nombreMatch)) ||
-        (p.sector && nombreMatch && p.sector.toLowerCase().includes(nombreMatch));
+      const pUbi = normalizeText(p.ubicacion || "");
+      const pSec = normalizeText(p.sector || "");
+      return (pUbi && pUbi === nombreMatch) || (pSec && pSec === nombreMatch);
     });
   }, [pasilloDetalle, productos]);
 
@@ -3164,7 +3318,9 @@ ${shapesXml}
                       key={i}
                       onClick={() => {
                         if (res.target) {
-                          iluminarSector(res.target, res.producto?.nombre || res.target.nombre);
+                          iluminarSector(res.target, res.producto?.nombre || res.target.nombre, res.producto || null);
+                        } else if (res.tipo === "producto") {
+                          toast.error(`No se encontró una góndola asignada a "${res.producto?.ubicacion || "Sin asignar"}" en el plano`);
                         }
                         setMostrarSugerencias(false);
                       }}
@@ -4624,7 +4780,7 @@ ${shapesXml}
                                       >
                                         <button
                                           type="button"
-                                          onClick={() => updateGondolaAsignada(g.nombre)}
+                                          onClick={() => updateGondolaAsignada(g.nombre, { persistir: true, mostrarToast: true })}
                                           className="px-2 py-1 flex items-center gap-1 cursor-pointer truncate"
                                         >
                                           {activo && <span className="font-black">✓</span>}
@@ -4667,6 +4823,12 @@ ${shapesXml}
                                   type="text"
                                   value={elementoSeleccionado.pasillo || ""}
                                   onChange={(e) => updatePasilloYLado(e.target.value, elementoSeleccionado.lado)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" && elementoSeleccionado.pasillo) {
+                                      e.preventDefault();
+                                      crearYAplicarPasillo(elementoSeleccionado.pasillo);
+                                    }
+                                  }}
                                   placeholder="Ej: 9-D, 11-D, 13-A..."
                                   className={`flex-1 min-w-0 p-2 rounded-xl ${t.bgInput} border border-amber-500/30 text-xs font-bold text-amber-300 focus:border-amber-400 focus:outline-none`}
                                 />
@@ -4697,7 +4859,14 @@ ${shapesXml}
                                     <button
                                       key={ladoOpt.id}
                                       type="button"
-                                      onClick={() => updatePasilloYLado(elementoSeleccionado.pasillo, ladoOpt.id)}
+                                      onClick={() => updatePasilloYLado(
+                                        elementoSeleccionado.pasillo,
+                                        ladoOpt.id,
+                                        {
+                                          persistir: Boolean(elementoSeleccionado.pasillo),
+                                          mostrarToast: Boolean(elementoSeleccionado.pasillo)
+                                        }
+                                      )}
                                       className={`py-1.5 px-0.5 rounded-xl text-[11px] font-bold border text-center transition-all cursor-pointer ${
                                         activo
                                           ? "bg-amber-500 text-slate-950 border-amber-400 shadow-md font-extrabold"
@@ -4730,7 +4899,11 @@ ${shapesXml}
                                       >
                                         <button
                                           type="button"
-                                          onClick={() => updatePasilloYLado(pCod, elementoSeleccionado.lado)}
+                                          onClick={() => updatePasilloYLado(
+                                            pCod,
+                                            elementoSeleccionado.lado || "Único",
+                                            { persistir: true, mostrarToast: true }
+                                          )}
                                           className="px-2 py-0.5 cursor-pointer"
                                         >
                                           {pNom}
